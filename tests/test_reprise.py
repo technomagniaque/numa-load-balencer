@@ -232,5 +232,34 @@ class KvmLiveOnlyWhenNeeded(unittest.TestCase):
         self.assertEqual((len([c for c in v.calls if c[0] == "numatune"]), ram), (1, {"web"}))
 
 
+class Dom0MemoryNeverEmpty(unittest.TestCase):
+    def test_xl_failures_are_errors_and_nothing_is_cached(self):
+        for failing in ("debug-keys", "dmesg"):
+            run = lambda cmd, f=failing: None if cmd[1] == f else ""  # noqa: E731
+            with self.assertRaises(xen.XlError):
+                xen.dom0_memory_cached(run, {}, now=1.0)
+
+    def test_dom0_missing_from_report_is_an_error(self):
+        report = "(XEN) Memory location of each domain:\n(XEN) d5 (total: 10):\n(XEN)     Node 0: 10\n"
+        with self.assertRaises(xen.XlError):
+            xen.dom0_memory(lambda cmd: report if cmd[1] == "dmesg" else "")
+
+    def test_xcpng_stops_when_dom0_memory_unknown(self):
+        m = load_script("xnp_dom0", NUMA_DIR / "xcp-ng/xcpng-numa-place", {})
+        from test_xen import FakeXe
+        xe = FakeXe()
+
+        def run(cmd):
+            return None if cmd[:2] == ["xl", "debug-keys"] else xe(cmd)
+        with tempfile.TemporaryDirectory() as tmp:
+            m.STATE = str(Path(tmp) / "state.json")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(m.main(["apply", "--sample", "0"], run=run), 1)
+            self.assertFalse(Path(m.STATE).exists())
+        self.assertIn("debug-keys", err.getvalue())
+        self.assertFalse([c for c in xe.calls if c[:2] == ["xe", "vm-param-set"]])
+
+
 if __name__ == "__main__":
     unittest.main()

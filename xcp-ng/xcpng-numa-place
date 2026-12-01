@@ -294,7 +294,11 @@ def _main(args: argparse.Namespace, run: xen.Runner) -> int:
         log("arrêt, rien n'est modifié : {}".format(exc))
         return 1
     # RAM du dom0 réservée dans le calcul (Xen ne la déplace pas), relue au plus 1 fois/h
-    dom0, saved = xen.dom0_memory_cached(run, st.load(STATE), now)
+    try:
+        dom0, saved = xen.dom0_memory_cached(run, st.load(STATE), now)
+    except xen.XlError as exc:
+        log("arrêt, rien n'est modifié : {}".format(exc))
+        return 1
     log("dom0 : " + xen.format_memory(dom0))
     state = None
     if args.sample > 0 and args.cmd != "status":
@@ -310,7 +314,11 @@ def _main(args: argparse.Namespace, run: xen.Runner) -> int:
     if args.cmd == "plan":
         show_plan(selected, state)
     elif args.cmd == "status":
-        show_status(selected, run)
+        try:
+            show_status(selected, run)
+        except xen.XlError as exc:
+            log(str(exc))
+            return 1
     else:
         applied = {vm.uuid: apply_one(vm, p, args.live, run) for vm, p in selected if p.nodes}
         moves = {vm.uuid: (before, p.node_ids) for vm, p in selected if applied.get(vm.uuid) and vm.mask

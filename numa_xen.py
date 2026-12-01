@@ -105,9 +105,14 @@ def parse_domain_memory(dmesg: str) -> Dict[int, Dict[int, int]]:
 
 
 def domain_memory(run: Runner = run_cmd) -> Dict[int, Dict[int, int]]:
+    """Mémoire par nœud de chaque domaine. Un échec de xl lève XlError : rendre {}
+    ferait croire que le dom0 n'occupe aucune RAM (et ce {} restait en cache 1 h)."""
     if run(["xl", "debug-keys", "u"]) is None:
-        return {}
-    return parse_domain_memory(run(["xl", "dmesg"]) or "")
+        raise XlError("« xl debug-keys u » a échoué : mémoire des domaines inconnue")
+    text = run(["xl", "dmesg"])
+    if text is None:
+        raise XlError("« xl dmesg » a échoué : mémoire des domaines inconnue")
+    return parse_domain_memory(text)
 
 
 def domain_cpu_times(run: Runner = run_cmd, by_name: bool = False) -> Dict[str, float]:
@@ -130,8 +135,14 @@ def domain_cpu_times(run: Runner = run_cmd, by_name: bool = False) -> Dict[str, 
 
 
 def dom0_memory(run: Runner = run_cmd) -> Dict[int, int]:
-    """Mémoire du dom0 par nœud (Mo), à réserver dans le calcul du placement."""
-    return {n: mb for n, mb in domain_memory(run).get(0, {}).items() if mb}
+    """Mémoire du dom0 par nœud (Mo), à réserver dans le calcul du placement.
+
+    Le dom0 absent du rapport (journal de Xen tronqué, format inattendu) est une
+    erreur, pas une réserve nulle : le passage suivant réessaie, rien n'est mis en cache."""
+    per_domain = domain_memory(run)
+    if 0 not in per_domain:
+        raise XlError("mémoire du dom0 absente de « xl dmesg » après « xl debug-keys u »")
+    return {n: mb for n, mb in per_domain[0].items() if mb}
 
 
 DOM0_KEY = "__dom0__"   # entrée du fichier d'état réservée à la mémoire du dom0
