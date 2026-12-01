@@ -694,7 +694,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sample", type=float, default=10.0, metavar="S",
                     help="mesure la charge CPU réelle pendant S secondes (0 : nominale)")
     args = ap.parse_args(argv)
+    # un seul « apply » à la fois (timer + lancement manuel) : voir numa_state.locked
+    with st.locked(STATE if args.cmd == "apply" else None):
+        return _main(args)
 
+
+def _main(args: argparse.Namespace) -> int:
     nodes = read_topology()
     if len(nodes) < 2:
         log("un seul nœud NUMA visible : rien à faire (vérifiez le BIOS, ex. NPS/interleaving)")
@@ -731,8 +736,8 @@ def main(argv: list[str] | None = None) -> int:
     moves = {str(g.vmid): (before, p.node_ids) for g, p in selected if applied.get(g.vmid)
              for before in [current_nodes(g, nodes)] if before not in ((), p.node_ids)}
     boots = {str(g.vmid): boot_id(g) for g, _ in selected}
-    st.save(STATE, st.record_moves(state if state is not None else saved, moves, boots, now))
-    return 0 if ok else 1
+    saved_ok = st.save(STATE, st.record_moves(state if state is not None else saved, moves, boots, now))
+    return 0 if ok and saved_ok else 1
 
 
 if __name__ == "__main__":

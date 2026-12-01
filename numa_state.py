@@ -5,12 +5,14 @@ et la date de son dernier déplacement. Le lissage évite de réagir à un pic d
 quelques secondes ; le délai évite qu'une VM fasse des allers-retours entre nœuds.
 Les fonctions rendent de nouveaux dictionnaires (aucune mutation). Python 3.6.
 """
+import contextlib
+import fcntl
 import json
 import os
 import sys
 import tempfile
 import time
-from typing import Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, Iterator, Mapping, Optional, Sequence, Tuple
 
 ALPHA = 0.5          # poids de la nouvelle mesure dans la moyenne lissée
 COOLDOWN_S = 600     # une VM déplacée ne rebouge pas avant 10 minutes
@@ -19,25 +21,66 @@ State = Dict[str, Dict[str, object]]
 
 
 def load(path: str) -> State:
+    """État du passage précédent ; {} au premier passage (fichier absent).
+
+    Un fichier illisible ou corrompu repart aussi de {} (moyennes et délais perdus,
+    rien de dangereux), mais on le dit : ce n'est pas un premier passage."""
     try:
         with open(path) as fh:
             data = json.load(fh)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as exc:
+        print("état illisible ({}), on repart de zéro : {}".format(path, exc), file=sys.stderr)
+        return {}
+    if not isinstance(data, dict):
+        print("état illisible ({}), on repart de zéro : pas un objet JSON".format(path),
+              file=sys.stderr)
+        return {}
+    return data
 
 
-def save(path: str, state: Mapping[str, Mapping[str, float]]) -> None:
-    """Écriture atomique (fichier temporaire puis renommage)."""
+def save(path: str, state: Mapping[str, Mapping[str, float]]) -> bool:
+    """Écriture atomique (fichier temporaire, fsync, renommage). Rend False en cas
+    d'échec (journalisé) : l'appelant sort alors en erreur, car sans état les délais
+    après déplacement sont perdus et une VM pourrait faire des allers-retours."""
     directory = os.path.dirname(path) or "."
+    tmp = None
     try:
         os.makedirs(directory, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=directory, prefix=".state-")
         with os.fdopen(fd, "w") as fh:
             json.dump(state, fh, indent=1, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())   # coupure (onduleur) : jamais un état vide après renommage
         os.replace(tmp, path)
+        return True
     except OSError as exc:
         print("état non sauvegardé ({}) : {}".format(path, exc), file=sys.stderr)
+        if tmp is not None and os.path.exists(tmp):
+            os.unlink(tmp)   # notre fichier temporaire, sinon il s'accumulerait
+        return False
+
+
+@contextlib.contextmanager
+def locked(path: Optional[str]) -> Iterator[None]:
+    """Verrou exclusif (flock) sur « path.lock » pendant un « apply ».
+
+    Le timer et un « apply » lancé à la main pourraient sinon tourner en même temps :
+    deux calculs sur le même état, deux séries de qm set / virsh define, et le
+    dernier à sauver efface les déplacements notés par l'autre. Le second attend
+    la fin du premier (un passage dure ~ --sample secondes). path None : sans verrou."""
+    if path is None:
+        yield
+        return
+    lock_path = path + ".lock"
+    os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+    with open(lock_path, "a") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def smooth(state: Mapping[str, Mapping[str, float]], samples: Mapping[str, float],
@@ -121,10 +164,15 @@ def measure(read_times: Callable[[], Dict[str, float]], seconds: float,
     """pCPU consommés par invité : écart de temps CPU cumulé sur « seconds » secondes.
 
     read_times() rend {clé: secondes CPU cumulées} ; un invité absent d'une des
-    deux lectures (démarré ou arrêté entre-temps) est ignoré."""
+    deux lectures (démarré ou arrêté entre-temps) est ignoré. Aucun invité en
+    marche à la 1re lecture : le résultat serait {} de toute façon, on n'attend
+    donc pas (au démarrage de l'hôte, le service passe avant les invités et ne
+    retarde plus leur démarrage de « seconds » secondes)."""
     sleep = sleep or time.sleep
     clock = clock or time.monotonic
     first, t0 = read_times(), clock()
+    if not first:
+        return {}
     sleep(seconds)
     second, t1 = read_times(), clock()
     elapsed = max(t1 - t0, 1e-6)

@@ -257,6 +257,12 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
 
 def main(argv: Optional[List[str]] = None, run: linux.Runner = linux.run_cmd) -> int:
     args = parse_args(argv)
+    # un seul « apply » à la fois (timer + lancement manuel) : voir numa_state.locked
+    with st.locked(STATE if args.cmd == "apply" else None):
+        return _main(args, run)
+
+
+def _main(args: argparse.Namespace, run: linux.Runner) -> int:
     nodes = linux.read_topology(SYSFS)
     if len(nodes) < 2:
         log("un seul nœud NUMA visible : rien à faire (vérifiez le BIOS, ex. NPS/interleaving)")
@@ -290,8 +296,8 @@ def main(argv: Optional[List[str]] = None, run: linux.Runner = linux.run_cmd) ->
     moves = {vm.name: (before, p.node_ids) for vm, p in selected if applied.get(vm.name) and vm.cpuset
              for before in [core.nodes_of_cpus(vm.cpuset, nodes)] if before != p.node_ids}
     boots = {vm.name: vm.domid for vm, _ in selected}
-    st.save(STATE, st.record_moves(state if state is not None else saved, moves, boots, now))
-    return 0 if all(applied.values()) else 1
+    saved_ok = st.save(STATE, st.record_moves(state if state is not None else saved, moves, boots, now))
+    return 0 if all(applied.values()) and saved_ok else 1
 
 
 if __name__ == "__main__":

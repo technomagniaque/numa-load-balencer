@@ -7,7 +7,7 @@ de chaque périphérique PCI (section « device topology »). Compatible Python 
 """
 import os
 import re
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numa_core as core
 import numa_linux as linux
@@ -72,9 +72,17 @@ def pci_node(addr: str, pci_nodes: Dict[str, int], sysfs: str = "/sys") -> Optio
     return None
 
 
+class XlError(RuntimeError):
+    """« xl » a échoué : sans topologie, on ne peut rien placer."""
+
+
 def read_topology(run: Runner = run_cmd) -> Tuple[List[core.Node], Dict[str, int]]:
+    """Topologie et nœud des cartes. Un échec de « xl info -n » lève XlError : le
+    confondre avec « un seul nœud » ferait sortir l'outil en succès sans rien faire."""
     text = run(["xl", "info", "-n"])
-    return parse_xl_info(text) if text else ([], {})
+    if not text:
+        raise XlError("« xl info -n » a échoué : topologie NUMA inconnue")
+    return parse_xl_info(text)
 
 
 def parse_domain_memory(dmesg: str) -> Dict[int, Dict[int, int]]:

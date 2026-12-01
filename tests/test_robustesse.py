@@ -8,9 +8,9 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import redirect_stderr
 from pathlib import Path
-from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -19,7 +19,11 @@ from test_kvm import FakeVirsh, domain, r710_sysfs  # noqa: E402
 from test_pve import FakeHost, load_script, write  # noqa: E402
 from test_xen import FakeXe  # noqa: E402
 
+import fcntl  # noqa: E402
+
 import numa_libvirt as lv  # noqa: E402
+import numa_state as st  # noqa: E402
+import numa_xen as xen  # noqa: E402
 
 NUMA_DIR = HERE.parent
 
@@ -196,6 +200,66 @@ class MovesOnlyWhenApplied(PveBase):
         entry = self.m.st.load(self.m.STATE)["300"]
         self.assertIn("moved", entry)
         self.assertEqual(entry["home"], [3])
+
+
+class StateFile(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "s.json")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_missing_file_is_silent_first_run(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(st.load(self.path), {})
+        self.assertEqual(err.getvalue(), "")
+
+    def test_corrupt_file_is_reported(self):
+        write(Path(self.path), "{tronqué")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(st.load(self.path), {})
+        self.assertIn("illisible", err.getvalue())
+
+    def test_save_roundtrip_and_failure_leaves_no_temp(self):
+        self.assertTrue(st.save(self.path, {"a": {"ema": 1.0}}))
+        self.assertEqual(st.load(self.path), {"a": {"ema": 1.0}})
+        with redirect_stderr(io.StringIO()), \
+                unittest.mock.patch("os.replace", side_effect=OSError("disque plein")):
+            self.assertFalse(st.save(self.path, {"a": {"ema": 2.0}}))
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), ["s.json"])
+
+    def test_lock_is_exclusive_and_released(self):
+        with st.locked(self.path):
+            with open(self.path + ".lock") as other:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with open(self.path + ".lock") as other:
+            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)   # libéré
+        with st.locked(None):
+            pass
+
+    def test_measure_does_not_sleep_when_nothing_runs(self):
+        slept = []
+        self.assertEqual(st.measure(lambda: {}, 10, sleep=slept.append), {})
+        self.assertEqual(slept, [])
+        reads = iter([{"a": 1.0}, {"a": 3.0}])
+        clock = iter([0.0, 2.0])
+        self.assertEqual(st.measure(lambda: next(reads), 2, sleep=slept.append,
+                                    clock=lambda: next(clock)), {"a": 1.0})
+        self.assertEqual(slept, [2])
+
+
+class XlFailure(unittest.TestCase):
+    def test_xl_failure_is_an_error_not_a_single_node(self):
+        with self.assertRaises(xen.XlError):
+            xen.read_topology(lambda cmd: None)
+        m = load_script("xnp_xl", NUMA_DIR / "xcp-ng/xcpng-numa-place", {})
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(m.main(["apply"], run=lambda cmd: None), 1)
+        self.assertIn("xl info", err.getvalue())
 
 
 if __name__ == "__main__":

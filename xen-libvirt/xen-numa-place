@@ -153,8 +153,17 @@ def main(argv: Optional[List[str]] = None, run: xen.Runner = xen.run_cmd) -> int
     ap.add_argument("--sample", type=float, default=10.0, metavar="S",
                     help="mesure la charge CPU réelle pendant S secondes (0 : nominale)")
     args = ap.parse_args(argv)
+    # un seul « apply » à la fois (timer + lancement manuel) : voir numa_state.locked
+    with st.locked(STATE if args.cmd == "apply" else None):
+        return _main(args, run)
 
-    nodes, pci_nodes = xen.read_topology(run)
+
+def _main(args: argparse.Namespace, run: xen.Runner) -> int:
+    try:
+        nodes, pci_nodes = xen.read_topology(run)
+    except xen.XlError as exc:
+        log("arrêt, rien n'est modifié : {}".format(exc))
+        return 1
     if len(nodes) < 2:
         log("un seul nœud NUMA visible : rien à faire (vérifiez le BIOS, ex. NPS/interleaving)")
         return 0
@@ -181,8 +190,8 @@ def main(argv: Optional[List[str]] = None, run: xen.Runner = xen.run_cmd) -> int
         moves = {vm.name: (before, p.node_ids) for vm, p in selected if applied.get(vm.name) and vm.cpuset
                  for before in [core.nodes_of_cpus(vm.cpuset, nodes)] if before != p.node_ids}
         boots = {vm.name: vm.domid for vm, _ in selected}
-        st.save(STATE, st.record_moves(state if state is not None else saved, moves, boots, now))
-        return 0 if all(applied.values()) else 1
+        saved_ok = st.save(STATE, st.record_moves(state if state is not None else saved, moves, boots, now))
+        return 0 if all(applied.values()) and saved_ok else 1
     return 0
 
 
