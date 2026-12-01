@@ -196,10 +196,18 @@ class MovesOnlyWhenApplied(PveBase):
 
     def test_successful_apply_records_move(self):
         self.host.ct(300, self.CT)
-        self.assertEqual(self.run_apply(), 0)
+        (self.root / "sys/fs/cgroup/lxc/300").mkdir(parents=True)   # conteneur en marche
+        self.assertEqual(self.run_apply(), 0)       # sans --live : sa RAM reste sur le nœud 3
         entry = self.m.st.load(self.m.STATE)["300"]
         self.assertIn("moved", entry)
         self.assertEqual(entry["home"], [3])
+
+    def test_stopped_guest_has_no_ram_origin(self):
+        self.host.ct(300, self.CT)                   # arrêté : RAM allouée au démarrage
+        self.assertEqual(self.run_apply(), 0)
+        entry = self.m.st.load(self.m.STATE)["300"]
+        self.assertIn("moved", entry)
+        self.assertNotIn("home", entry)
 
 
 class LivePinningSkipsNoOps(PveBase):

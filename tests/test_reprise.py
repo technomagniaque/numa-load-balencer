@@ -9,6 +9,7 @@ import json
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import redirect_stderr
 from pathlib import Path
 
@@ -93,6 +94,113 @@ class ReadFailuresAreErrors(unittest.TestCase):
             self.assertEqual(m.main(["apply", "--sample", "1"], run=run), 1)
         self.assertIn("domstats", err.getvalue())
         self.assertFalse([c for c in v.calls if c[0] == "define"])
+
+
+class LockedButAlreadyPlaced(PveBase):
+    CT = "cores: 2\nmemory: 2048\n"
+
+    def test_lock_without_pending_change_is_not_an_error(self):
+        path = self.host.ct(300, self.CT)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(self.m.main(["apply", "--sample", "0"]), 0)   # placé
+        path.write_text(path.read_text() + "lock: backup\n")              # vzdump démarre
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(self.m.main(["apply", "--sample", "0"]), 0)
+        self.assertNotIn("verrouillé", err.getvalue())
+
+
+class LiveCommandsOnlyWhenNeeded(PveBase):
+    VM = ("cores: 2\nmemory: 2048\ntags: numa-auto\naffinity: 0-1\n"
+          "numa: 1\nnuma0: cpus=0-1,hostnodes=0,memory=2048,policy=bind\n")
+
+    def running_vm(self, body, cpus):
+        self.host.vm(100, body)
+        write(self.root / "run/qemu-server/100.pid", "4242\n")
+        g, p = self.placed(100)
+        for tid in (4242, 4243):
+            write(self.root / "proc/4242/task/{}/status".format(tid),
+                  "Cpus_allowed_list:\t{}\n".format(cpus(p)))
+        return g, p
+
+    def live(self, g, p, moved):
+        calls, ram = [], set()
+        err = io.StringIO()
+        with redirect_stderr(err), unittest.mock.patch.object(
+                self.m.shutil, "which", return_value="/usr/bin/migratepages"):
+            ok = self.m.apply_live(p, g, run=lambda c: calls.append(c[0]) or True,
+                                   moved=moved, ram_moved=ram)
+        return ok, calls, ram, err.getvalue()
+
+    def test_pinned_and_unchanged_runs_nothing(self):
+        g, p = self.running_vm(self.VM, lambda p: self.m.format_cpulist(p.cpus))
+        self.assertEqual(self.live(g, p, moved=False)[:3], (True, [], set()))
+
+    def test_moved_vm_migrates_its_ram_and_reports_it(self):
+        g, p = self.running_vm(self.VM, lambda p: self.m.format_cpulist(p.cpus))
+        ok, calls, ram, _ = self.live(g, p, moved=True)
+        self.assertEqual((ok, calls, ram), (True, ["migratepages"], {"100"}))
+
+    def test_repinned_vm_migrates_too(self):
+        g, p = self.running_vm(self.VM, lambda p: "0-63")
+        self.assertEqual(self.live(g, p, moved=False)[1], ["taskset", "migratepages"])
+
+    def test_vfio_message_only_when_something_changed(self):
+        vfio = self.VM + "hostpci0: 0000:43:00.0\n"
+        g, p = self.running_vm(vfio, lambda p: self.m.format_cpulist(p.cpus))
+        self.assertNotIn("VFIO", self.live(g, p, moved=False)[3])
+        ok, calls, ram, err = self.live(g, p, moved=True)
+        self.assertIn("VFIO", err)
+        self.assertEqual((calls, ram), ([], set()))     # jamais migratepages sous VFIO
+
+    def test_unresolved_mapping_is_still_vfio(self):
+        vfio = self.VM + "hostpci0: mapping=absente\n"
+        g, p = self.running_vm(vfio, lambda p: "0-63")
+        self.assertNotIn("migratepages", self.live(g, p, moved=True)[1])
+
+    def test_lxc_cpuset_written_only_when_different(self):
+        self.host.ct(200, "cores: 2\nmemory: 2048\n")
+        g, p = self.placed(200)
+        cg = self.root / "sys/fs/cgroup/lxc/200"
+        write(cg / "cpuset.cpus", self.m.format_cpulist(p.cpus) + "\n")
+        write(cg / "cpuset.mems", "0-3\n")
+        ram = set()
+        self.assertTrue(self.m.apply_live(p, g, ram_moved=ram))
+        self.assertEqual((cg / "cpuset.mems").read_text(), self.m.format_cpulist(p.node_ids))
+        self.assertEqual(ram, {"200"})
+        before = (cg / "cpuset.cpus").stat().st_mtime_ns
+        ram.clear()
+        self.assertTrue(self.m.apply_live(p, g, ram_moved=ram))
+        self.assertEqual(((cg / "cpuset.cpus").stat().st_mtime_ns, ram), (before, set()))
+
+
+class RamOrigin(unittest.TestCase):
+    def test_ram_that_followed_the_guest_leaves_no_origin(self):
+        s = st.record_moves({}, {"a": ((1,), (2,)), "b": ((1,), (2,))}, {"a": "7", "b": "8"},
+                            now=10.0, ram_moved={"a"})
+        self.assertNotIn("home", s["a"])
+        self.assertEqual(s["b"]["home"], [1])
+        s = st.record_moves(s, {"b": ((2,), (3,))}, {"b": "8"}, now=20.0, ram_moved={"b"})
+        self.assertNotIn("home", s["b"])            # ancienne origine effacée aussi
+
+    def test_lxc_restart_forgets_origin(self):
+        case = PveBase("setUp")
+        case.setUp()
+        self.addCleanup(case.tearDown)
+        case.host.ct(300, "cores: 2\nmemory: 2048\n")
+        cg = case.root / "sys/fs/cgroup/lxc/300"
+        cg.mkdir(parents=True)
+        g = case.m.load_guests()[0]
+        first = case.m.boot_id(g)
+        self.assertTrue(first.startswith("cg"))
+        state = st.record_moves({}, {"300": ((1,), (2,))}, {"300": first}, now=1.0)
+        self.assertEqual(st.home(state, "300", first), (1,))
+        # arrêt puis redémarrage : nouveau cgroup. Sous cgroup v2 l'inode est l'id du
+        # cgroup, jamais réutilisé ; ici on garde l'ancien répertoire pour l'imiter
+        cg.rename(cg.with_name("300-ancien"))
+        cg.mkdir()
+        self.assertNotEqual(case.m.boot_id(g), first)
+        self.assertEqual(st.home(state, "300", case.m.boot_id(g)), ())
 
 
 if __name__ == "__main__":

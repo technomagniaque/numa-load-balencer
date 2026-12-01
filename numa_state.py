@@ -125,19 +125,27 @@ def home(state: Mapping[str, Mapping[str, object]], key: str, boot: str = "") ->
 
 def record_moves(state: Mapping[str, Mapping[str, object]],
                  moves: Mapping[str, Tuple[Sequence[int], Sequence[int]]],
-                 boots: Mapping[str, str], now: float) -> State:
+                 boots: Mapping[str, str], now: float,
+                 ram_moved: Iterable[str] = ()) -> State:
     """Note chaque déplacement (avant, après) : date, et nœud d'origine de la RAM.
 
-    Le premier déplacement retient l'origine ; le retour sur l'origine l'efface."""
+    Le premier déplacement retient l'origine ; le retour sur l'origine l'efface.
+    Il n'y a pas d'origine à retenir — et une ancienne est effacée — quand la RAM
+    est déjà là où va l'invité : invité arrêté (boot vide : sa RAM sera allouée au
+    démarrage sur ses nouveaux nœuds), ou RAM déplacée avec lui (« ram_moved » :
+    migratepages, cpuset.mems d'un LXC, virsh numatune --live). La retenir
+    provoquerait plus tard un « retour près de sa RAM » inutile, donc une migration."""
+    moved_ram = set(ram_moved)
     out = {k: dict(v) for k, v in state.items()}
     for key, (before, after) in moves.items():
         entry = dict(out.get(key, {}), moved=now)
-        origin = home(state, key, boots.get(key, ""))
-        if origin and tuple(sorted(after)) == origin:
+        boot = boots.get(key, "")
+        origin = home(state, key, boot)
+        if not boot or key in moved_ram or (origin and tuple(sorted(after)) == origin):
             entry.pop("home", None)
             entry.pop("boot", None)
         elif not origin:
-            entry.update(home=sorted(before), boot=boots.get(key, ""))
+            entry.update(home=sorted(before), boot=boot)
         out[key] = entry
     return out
 

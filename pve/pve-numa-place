@@ -356,8 +356,17 @@ def current_cpus(g: Guest) -> tuple[int, ...]:
 
 
 def boot_id(g: Guest) -> str:
-    """PID QEMU : change à chaque démarrage de la VM (la RAM est alors réallouée)."""
-    return (_qemu_pid(g.vmid) or "") if g.kind == "qemu" else ""
+    """Change à chaque démarrage de l'invité (sa RAM est alors réallouée) ; "" s'il est arrêté.
+
+    KVM : PID QEMU. LXC : numéro d'inode du cgroup du conteneur ; sous cgroup v2 c'est
+    l'identifiant du cgroup, unique et nouveau à chaque démarrage. Avant, un LXC avait
+    toujours "" : le nœud d'origine de sa RAM n'était jamais oublié après un redémarrage."""
+    if g.kind == "qemu":
+        return _qemu_pid(g.vmid) or ""
+    try:
+        return "cg{}".format(os.stat(f"{SYSFS}/fs/cgroup/lxc/{g.vmid}").st_ino)
+    except OSError:
+        return ""
 
 
 def cpu_seconds(g: Guest) -> float | None:
@@ -427,7 +436,20 @@ def qemu_changes(p: Placement, g: Guest) -> dict[str, str]:
     return changes
 
 
+def _lxc_in_place(p: Placement, g: Guest) -> bool:
+    """Valeurs déjà en place (marque, cpuset.cpus, cpuset.mems), quel que soit l'ordre des
+    lignes : Proxmox réécrit le .conf dans son propre ordre dès qu'il le touche (pct set,
+    verrou d'une sauvegarde). Comparer le texte faisait réécrire une config inchangée."""
+    def same(key: str, values: tuple[int, ...] | None) -> bool:
+        raw = g.get(key)
+        return raw is None if values is None else (raw is not None and parse_cpulist(raw) == values)
+    return (is_auto(g) and same(LXC_CPUS, tuple(sorted(set(p.cpus))))
+            and same(LXC_MEMS, tuple(p.node_ids) if p.policy == "bind" else None))
+
+
 def lxc_new_conf(p: Placement, g: Guest) -> str | None:
+    if _lxc_in_place(p, g):
+        return None
     drop = (f"{LXC_CPUS}:", f"{LXC_MEMS}:", "tags:")
     main = [line for line in g.main if not line.startswith(drop)]
     while main and not main[-1].strip():
@@ -456,10 +478,17 @@ def _qemu_pid(vmid: int) -> str | None:
     return pid if pid and os.path.isdir(f"{PROC}/{pid}") else None
 
 
-def apply_live(p: Placement, g: Guest, run=None) -> bool:
+def apply_live(p: Placement, g: Guest, run=None, moved: bool = True,
+               ram_moved: set[str] | None = None) -> bool:
     """Applique le placement à l'invité en marche. Rend False si une étape a échoué
     alors que l'invité tourne toujours (un invité arrêté pendant le passage n'est
-    pas une erreur : il sera placé par sa config au prochain démarrage)."""
+    pas une erreur : il sera placé par sa config au prochain démarrage).
+
+    moved : la config vient d'être réécrite. Sans cela, et si tous les threads QEMU
+    sont déjà sur les bons CPU, rien n'est relancé : ni taskset, ni migratepages (qui
+    parcourt toute la RAM de la VM à chaque appel), ni le message VFIO (toutes les
+    30 s dans le journal). ram_moved reçoit le vmid si la RAM a été déplacée avec
+    l'invité : son nœud d'origine n'a alors plus de sens (numa_state.record_moves)."""
     run = run or _run  # résolu à l'appel (remplaçable en test)
     cpus, mems = format_cpulist(p.cpus), format_cpulist(p.node_ids)
     if g.kind == "qemu":
@@ -468,30 +497,44 @@ def apply_live(p: Placement, g: Guest, run=None) -> bool:
             return True
         gone = lambda: not os.path.isdir(f"{PROC}/{pid}")  # noqa: E731
         ok = True
-        if not linux.threads_pinned(pid, p.cpus, PROC):   # déjà en place : pas de fork
+        repin = not linux.threads_pinned(pid, p.cpus, PROC)
+        if repin:
             ok = run(["taskset", "-a", "-cp", cpus, pid]) or gone()
-        if g.pci:  # VFIO verrouille la RAM de l'invité : pas de migration à chaud
+        if not (moved or repin):
+            return bool(ok)
+        if g.vfio:  # VFIO verrouille la RAM de l'invité : pas de migration à chaud
             log(f"{g.vmid}: RAM figée par VFIO, déplacée au prochain démarrage")
         elif p.policy == "bind" and shutil.which("migratepages"):
-            ok = (run(["migratepages", pid, "all", mems]) or gone()) and ok
+            if run(["migratepages", pid, "all", mems]):
+                if ram_moved is not None:
+                    ram_moved.add(str(g.vmid))
+            else:
+                ok = gone() and ok
         return bool(ok)
     cg = f"{SYSFS}/fs/cgroup/lxc/{g.vmid}"
     if not os.path.isdir(cg):
         return True
-    ok = _write_cg(f"{cg}/cpuset.cpus", cpus)
+    ok = _set_cg(f"{cg}/cpuset.cpus", p.cpus) is not None
     if p.policy == "bind":
-        ok = _write_cg(f"{cg}/cpuset.mems", mems) and ok  # cgroup v2 migre les pages
+        written = _set_cg(f"{cg}/cpuset.mems", p.node_ids)   # cgroup v2 migre les pages
+        if written and ram_moved is not None:
+            ram_moved.add(str(g.vmid))
+        ok = written is not None and ok
     return ok or not os.path.isdir(cg)
 
 
-def _write_cg(path: str, value: str) -> bool:
+def _set_cg(path: str, values: tuple[int, ...]) -> bool | None:
+    """Écrit une liste cpuset si elle diffère : True écrite, False déjà en place, None échec."""
+    current = _read(path)
+    if current is not None and current.strip() and parse_cpulist(current) == tuple(sorted(set(values))):
+        return False
     try:
         with open(path, "w", encoding="utf-8") as fh:
-            fh.write(value)
+            fh.write(format_cpulist(values))
         return True
     except OSError as exc:
         log(f"échec écriture {path} : {exc}")
-        return False
+        return None
 
 
 def _write_conf(p: Placement, g: Guest, run) -> bool | None:
@@ -533,18 +576,23 @@ def _replace_lxc_conf(g: Guest, text: str) -> bool:
     return True
 
 
-def apply_one(p: Placement, g: Guest, live: bool, run=None) -> bool:
+def apply_one(p: Placement, g: Guest, live: bool, run=None,
+              ram_moved: set[str] | None = None) -> bool:
     run = run or _run  # résolu à l'appel (remplaçable en test)
-    if g.get("lock"):
-        log(f"{g.vmid}: verrouillé ({g.get('lock')}), ignoré")
+    pending = bool(qemu_changes(p, g)) if g.kind == "qemu" else lxc_new_conf(p, g) is not None
+    # un verrou (vzdump, snapshot, migration…) n'empêche que d'ÉCRIRE la config : un invité
+    # déjà bien placé n'est pas une erreur (avant : chaque passage échouait pendant
+    # toute la durée d'une sauvegarde)
+    if pending and g.get("lock"):
+        log(f"{g.vmid}: verrouillé ({g.get('lock')}), placement non écrit")
         return False
-    changed = _write_conf(p, g, run)
+    changed = _write_conf(p, g, run) if pending else False
     if changed is None:
         return False
     if changed:
         log(f"{g.kind} {g.vmid}: nœud(s) {format_cpulist(p.node_ids)} ({p.reason}, {p.policy})")
     if live:
-        return apply_live(p, g, run)
+        return apply_live(p, g, run, moved=changed, ram_moved=ram_moved)
     return True
 
 
@@ -600,8 +648,9 @@ def _isolate_on_shared_ioh(
 def build_plan(nodes: list[Node], guests: list[Guest], cores_only: bool = False,
                rebalance: bool = False, state: st.State | None = None,
                now: float = 0.0, reserved_mb: dict[int, int] | None = None,
-               spread: bool = False) -> list[tuple[Guest, Placement]]:
-    shared_ioh = linux.shared_pci_ioh(SYSFS)
+               spread: bool = False, shared_ioh: bool | None = None) -> list[tuple[Guest, Placement]]:
+    if shared_ioh is None:
+        shared_ioh = linux.shared_pci_ioh(SYSFS)
     reqs = [to_request(g, nodes, state, now, shared_ioh) for g in guests]
     placements = core.plan(nodes, reqs, cores_only, rebalance, reserved_mb, spread)
     if shared_ioh:
@@ -626,10 +675,10 @@ def pci_irq_targets(pairs: list[tuple[Guest, Placement]],
     return targets
 
 
-def host_irq_cpus_for(nodes: list[Node],
-                      pairs: list[tuple[Guest, Placement]]) -> tuple[int, ...] | None:
+def host_irq_cpus_for(nodes: list[Node], pairs: list[tuple[Guest, Placement]],
+                      shared_ioh: bool | None = None) -> tuple[int, ...] | None:
     """Cœurs dédiés aux IRQ PCIe hôtes (jamais partagés avec une VM KVM) sur IOH partagé."""
-    if not linux.shared_pci_ioh(SYSFS):
+    if not (linux.shared_pci_ioh(SYSFS) if shared_ioh is None else shared_ioh):
         return None
     guests = [g for g, _ in pairs]
     placements = {str(g.vmid): p for g, p in pairs}
@@ -637,8 +686,8 @@ def host_irq_cpus_for(nodes: list[Node],
     return host_cpus
 
 
-def apply_pci_irqs(nodes: list[Node],
-                   pairs: list[tuple[Guest, Placement]]) -> tuple[int, int]:
+def apply_pci_irqs(nodes: list[Node], pairs: list[tuple[Guest, Placement]],
+                   shared_ioh: bool | None = None) -> tuple[int, int]:
     """Dirige les IRQ VFIO vers les cœurs exacts de leur VM et (sur IOH partagé)
     les IRQ PCIe hôtes non-passthrough vers les cœurs dédiés sans VM KVM."""
     if linux.irqbalance_running(PROC):
@@ -647,19 +696,22 @@ def apply_pci_irqs(nodes: list[Node],
         log("IRQ PCIe : irqbalance tourne, affinités d'IRQ NON appliquées "
             "(arrêter irqbalance pour que pve-numa-place les gère)")
         return 0, 0
-    shared_ioh = linux.shared_pci_ioh(SYSFS)
+    if shared_ioh is None:
+        shared_ioh = linux.shared_pci_ioh(SYSFS)
     targets = pci_irq_targets(pairs, running_only=True)
-    host_cpus = host_irq_cpus_for(nodes, pairs) if shared_ioh else None
+    host_cpus = host_irq_cpus_for(nodes, pairs, shared_ioh) if shared_ioh else None
     if not targets and not host_cpus:
         return 0, 0
     irq_plan = linux.plan_pci_irqs(nodes, targets, shared_ioh, SYSFS, host_irq_cpus=host_cpus)
     return linux.apply_pci_irqs(irq_plan, PROC)
 
 
-def show_pci_irq_plan(nodes: list[Node], pairs: list[tuple[Guest, Placement]]) -> None:
-    shared_ioh = linux.shared_pci_ioh(SYSFS)
+def show_pci_irq_plan(nodes: list[Node], pairs: list[tuple[Guest, Placement]],
+                      shared_ioh: bool | None = None) -> None:
+    if shared_ioh is None:
+        shared_ioh = linux.shared_pci_ioh(SYSFS)
     targets = pci_irq_targets(pairs, running_only=False)
-    host_cpus = host_irq_cpus_for(nodes, pairs) if shared_ioh else None
+    host_cpus = host_irq_cpus_for(nodes, pairs, shared_ioh) if shared_ioh else None
     if not targets and host_cpus is None:
         return
     parts: list[str] = []
@@ -723,21 +775,25 @@ def _main(args: argparse.Namespace) -> int:
     state = None
     if args.sample > 0 and args.cmd != "status":
         state = st.smooth(saved, measure_usage(guests, args.sample))
+    # topologie PCI (tous les périphériques de /sys) lue une seule fois par passage
+    shared_ioh = linux.shared_pci_ioh(SYSFS)
     pairs = build_plan(nodes, guests, args.cores_only, args.rebalance, state, now, host,
-                       spread=not args.smt_share)
+                       spread=not args.smt_share, shared_ioh=shared_ioh)
     selected = [(g, p) for g, p in pairs if not args.vmids or g.vmid in args.vmids]
     if args.cmd == "plan":
         show_plan(selected, state)
-        show_pci_irq_plan(nodes, pairs)
+        show_pci_irq_plan(nodes, pairs, shared_ioh)
         return 0
     if args.cmd == "status":
         for g, _ in selected:
             print(f"{g.kind:<4} {g.vmid:>6}  {actual_state(g)}")
         return 0
-    applied = {g.vmid: apply_one(p, g, args.live) for g, p in selected if p.nodes}
+    ram_moved: set[str] = set()
+    applied = {g.vmid: apply_one(p, g, args.live, ram_moved=ram_moved)
+               for g, p in selected if p.nodes}
     ok = all(applied.values())
     if args.live:
-        changed, skipped = apply_pci_irqs(nodes, pairs)
+        changed, skipped = apply_pci_irqs(nodes, pairs, shared_ioh)
         if changed or skipped:
             extra = f" ({skipped} managées ignorées)" if skipped else ""
             log(f"IRQ PCIe : {changed} mise(s) à jour{extra}")
@@ -746,7 +802,8 @@ def _main(args: argparse.Namespace) -> int:
     moves = {str(g.vmid): (before, p.node_ids) for g, p in selected if applied.get(g.vmid)
              for before in [current_nodes(g, nodes)] if before not in ((), p.node_ids)}
     boots = {str(g.vmid): boot_id(g) for g, _ in selected}
-    new_state = st.record_moves(state if state is not None else saved, moves, boots, now)
+    new_state = st.record_moves(state if state is not None else saved, moves, boots, now,
+                                ram_moved)
     saved_ok = st.save(STATE, st.prune(new_state, (str(g.vmid) for g in guests)))
     return 0 if ok and saved_ok else 1
 
