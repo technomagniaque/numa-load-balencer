@@ -30,7 +30,7 @@ import os
 import re
 import sys
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 
 def _import_libs():
@@ -142,8 +142,10 @@ def _isolate_on_shared_ioh(
 def build_plan(nodes: List[core.Node], vms: List[Vm], cores_only: bool = False,
                rebalance: bool = False, reserved_mb: Optional[Dict[int, int]] = None,
                state: Optional[st.State] = None, now: float = 0.0,
-               spread: bool = False) -> List[Tuple[Vm, core.Placement]]:
-    shared_ioh = linux.shared_pci_ioh(SYSFS)
+               spread: bool = False, shared_ioh: Optional[bool] = None
+               ) -> List[Tuple[Vm, core.Placement]]:
+    if shared_ioh is None:
+        shared_ioh = linux.shared_pci_ioh(SYSFS)
     reqs = [to_request(vm, nodes, state, now, shared_ioh) for vm in vms]
     placements = core.plan(nodes, reqs, cores_only, rebalance, reserved_mb, spread)
     if shared_ioh:
@@ -158,16 +160,24 @@ def wanted_numatune(p: core.Placement) -> Tuple[str, str]:
     return ("strict" if p.policy == "bind" else "preferred", core.format_cpulist(p.node_ids))
 
 
-def apply_live(vm: Vm, p: core.Placement, run: linux.Runner) -> bool:
+def apply_live(vm: Vm, p: core.Placement, run: linux.Runner, moved: bool = True,
+               ram_moved: Optional[Set[str]] = None) -> bool:
+    """Épinglage à chaud. moved : la définition vient d'être réécrite. Sans cela, et si
+    tous les threads QEMU sont déjà sur les bons CPU, rien n'est relancé (ni vcpupin,
+    ni numatune --live, ni le message VFIO toutes les 30 s). ram_moved reçoit le nom
+    de la VM si sa RAM a été déplacée avec elle (numa_state.record_moves)."""
     cpus = core.format_cpulist(p.cpus)
     pid = qemu_pid(vm)
     ok = True
     # tous les threads QEMU (vCPU et émulateur) déjà sur ces CPU : les vcpupin /
     # emulatorpin ne changeraient rien, et coûteraient vcpus + 1 appels virsh par passage
-    if not (pid and linux.threads_pinned(pid, p.cpus, PROC)):
+    repin = not (pid and linux.threads_pinned(pid, p.cpus, PROC))
+    if repin:
         ok = all(virsh(run, "vcpupin", vm.name, str(i), cpus, "--live") is not None
                  for i in range(vm.vcpus))
         ok = virsh(run, "emulatorpin", vm.name, cpus, "--live") is not None and ok
+    if not (moved or repin):
+        return ok
     mode, nodeset = wanted_numatune(p)
     if vm.pci:
         log("{}: RAM figée par VFIO, placée au prochain démarrage".format(vm.name))
@@ -175,18 +185,23 @@ def apply_live(vm: Vm, p: core.Placement, run: linux.Runner) -> bool:
         # libvirt ne déplace la RAM à chaud qu'en mode strict (cgroup cpuset.mems)
         if virsh(run, "numatune", vm.name, "--nodeset", nodeset, "--live") is None:
             log("{}: RAM non déplacée à chaud, placée au prochain démarrage".format(vm.name))
+        elif ram_moved is not None:
+            ram_moved.add(vm.name)
     return ok
 
 
-def apply_one(vm: Vm, p: core.Placement, live: bool, run: linux.Runner = linux.run_cmd) -> bool:
+def apply_one(vm: Vm, p: core.Placement, live: bool, run: linux.Runner = linux.run_cmd,
+              ram_moved: Optional[Set[str]] = None) -> bool:
     wanted = wanted_numatune(p)
+    moved = False
     if vm.cpuset != p.cpus or lv.numatune_of(vm) != wanted or vm.mode != "auto":
         if not lv.define(lambda *a: virsh(run, *a), lv.placed_xml(vm, p.cpus, wanted)):
             return False
+        moved = True
         log("{}: nœud(s) {} ({}, numatune {})".format(
             vm.name, core.format_cpulist(p.node_ids), p.reason, wanted[0]))
     if live and vm.running:
-        return apply_live(vm, p, run)
+        return apply_live(vm, p, run, moved=moved, ram_moved=ram_moved)
     return True
 
 
@@ -207,8 +222,8 @@ def pci_irq_targets(pairs: List[Tuple[Vm, core.Placement]],
     return targets
 
 
-def apply_pci_irqs(nodes: List[core.Node],
-                   pairs: List[Tuple[Vm, core.Placement]]) -> Tuple[int, int]:
+def apply_pci_irqs(nodes: List[core.Node], pairs: List[Tuple[Vm, core.Placement]],
+                   shared_ioh: Optional[bool] = None) -> Tuple[int, int]:
     """IRQ VFIO vers les CPU de leur VM, IRQ hôtes vers les cœurs dédiés (IOH partagé)."""
     if linux.irqbalance_running(PROC):
         # même règle que pve-numa-place (2d1aaff) : irqbalance et cet outil se
@@ -216,7 +231,8 @@ def apply_pci_irqs(nodes: List[core.Node],
         log("IRQ PCIe : irqbalance tourne, affinités d'IRQ NON appliquées "
             "(arrêter irqbalance pour que kvm-numa-place les gère)")
         return 0, 0
-    shared_ioh = linux.shared_pci_ioh(SYSFS)
+    if shared_ioh is None:
+        shared_ioh = linux.shared_pci_ioh(SYSFS)
     targets = pci_irq_targets(pairs, running_only=True)
     host_cpus = None  # type: Optional[Tuple[int, ...]]
     if shared_ioh:
@@ -291,8 +307,9 @@ def _main(args: argparse.Namespace, run: linux.Runner) -> int:
         except lv.LibvirtError as exc:
             log("arrêt, rien n'est modifié : {}".format(exc))
             return 1
+    shared_ioh = linux.shared_pci_ioh(SYSFS)   # tout /sys/bus/pci : une lecture par passage
     pairs = build_plan(nodes, vms, args.cores_only, args.rebalance, host, state, now,
-                       spread=not args.smt_share)
+                       spread=not args.smt_share, shared_ioh=shared_ioh)
     selected = [(vm, p) for vm, p in pairs if not args.vms or vm.name in args.vms]
     if args.cmd == "plan":
         show_plan(selected, state)
@@ -300,16 +317,19 @@ def _main(args: argparse.Namespace, run: linux.Runner) -> int:
     if args.cmd == "status":
         show_status(selected)
         return 0
-    applied = {vm.name: apply_one(vm, p, args.live, run) for vm, p in selected if p.nodes}
+    ram_moved = set()  # type: Set[str]
+    applied = {vm.name: apply_one(vm, p, args.live, run, ram_moved)
+               for vm, p in selected if p.nodes}
     if args.live:
-        changed, skipped = apply_pci_irqs(nodes, pairs)
+        changed, skipped = apply_pci_irqs(nodes, pairs, shared_ioh)
         if changed or skipped:
             extra = " ({} managées ignorées)".format(skipped) if skipped else ""
             log("IRQ PCIe : {} mise(s) à jour{}".format(changed, extra))
     moves = {vm.name: (before, p.node_ids) for vm, p in selected if applied.get(vm.name) and vm.cpuset
              for before in [core.nodes_of_cpus(vm.cpuset, nodes)] if before != p.node_ids}
     boots = {vm.name: vm.domid for vm, _ in selected}
-    new_state = st.record_moves(state if state is not None else saved, moves, boots, now)
+    new_state = st.record_moves(state if state is not None else saved, moves, boots, now,
+                                ram_moved)
     saved_ok = st.save(STATE, st.prune(new_state, (vm.name for vm in vms)))
     return 0 if all(applied.values()) and saved_ok else 1
 

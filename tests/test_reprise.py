@@ -203,5 +203,34 @@ class RamOrigin(unittest.TestCase):
         self.assertEqual(st.home(state, "300", case.m.boot_id(g)), ())
 
 
+class KvmLiveOnlyWhenNeeded(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        r710_sysfs(self.root)
+        self.k = load_script("knp_live", NUMA_DIR / "kvm/kvm-numa-place", {})
+        self.k.SYSFS, self.k.PROC = str(self.root / "sys"), str(self.root / "proc")
+        self.k.PIDS = str(self.root / "run")
+
+    def test_numatune_live_only_after_a_move_and_reported(self):
+        tune = ("<numatune><memory mode='strict' nodeset='0'/></numatune>"
+                "<metadata><np:place xmlns:np='urn:numa-place:1' mode='auto'/></metadata>")
+        v = FakeVirsh({"web": domain("web", 2, extra=tune)}, running=("web",))
+        nodes = self.k.linux.read_topology(self.k.SYSFS)
+        (vm, p), = self.k.build_plan(nodes, self.k.load_vms(v), spread=True)
+        self.assertEqual(p.policy, "bind")
+        write(self.root / "run/web.pid", "77\n")
+        write(self.root / "proc/77/task/77/status",
+              "Cpus_allowed_list:\t{}\n".format(self.k.core.format_cpulist(p.cpus)))
+        ram = set()
+        with redirect_stderr(io.StringIO()):
+            self.assertTrue(self.k.apply_live(vm, p, v, moved=False, ram_moved=ram))
+        self.assertEqual(([c for c in v.calls if c[0] == "numatune"], ram), ([], set()))
+        with redirect_stderr(io.StringIO()):
+            self.assertTrue(self.k.apply_live(vm, p, v, moved=True, ram_moved=ram))
+        self.assertEqual((len([c for c in v.calls if c[0] == "numatune"]), ram), (1, {"web"}))
+
+
 if __name__ == "__main__":
     unittest.main()
