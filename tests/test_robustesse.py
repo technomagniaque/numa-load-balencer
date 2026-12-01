@@ -106,5 +106,56 @@ class XeFailures(unittest.TestCase):
             self.m.load_vms(run)
 
 
+class PveBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.host = FakeHost(self.root)
+        self.m = load_script("pnp_rob", NUMA_DIR / "pve/pve-numa-place", dict(
+            PNP_SYSFS=str(self.root / "sys"), PNP_PROC=str(self.root / "proc"),
+            PNP_PVE_DIR=str(self.root / "pve"), PNP_RUN_DIR=str(self.root / "run"),
+            PNP_NODENAME="pve1", PNP_STATE=str(self.root / "state.json")))
+        self.m.STATE = str(self.root / "state.json")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def placed(self, vmid):
+        nodes = self.m.read_topology()
+        pairs = self.m.build_plan(nodes, self.m.load_guests(), spread=True)
+        return next((g, p) for g, p in pairs if g.vmid == vmid)
+
+
+class PveConfRaces(PveBase):
+    """Invités supprimés ou modifiés pendant le passage."""
+
+    def test_conf_deleted_before_read_is_skipped(self):
+        with redirect_stderr(io.StringIO()):
+            self.assertIsNone(self.m.load_guest("lxc", str(self.root / "pve/lxc/999.conf")))
+
+    def test_lxc_conf_changed_meanwhile_is_not_overwritten(self):
+        path = self.host.ct(200, "cores: 2\nmemory: 2048\n")
+        g, p = self.placed(200)
+        path.write_text("cores: 2\nmemory: 4096\n")            # pct set pendant le passage
+        with redirect_stderr(io.StringIO()):
+            self.assertIsNone(self.m._write_conf(p, g, run=None))
+        self.assertEqual(path.read_text(), "cores: 2\nmemory: 4096\n")
+
+    def test_lxc_conf_deleted_meanwhile_is_not_recreated(self):
+        path = self.host.ct(201, "cores: 2\nmemory: 2048\n")
+        g, p = self.placed(201)
+        path.unlink()                                            # pct destroy pendant le passage
+        with redirect_stderr(io.StringIO()):
+            self.assertIsNone(self.m._write_conf(p, g, run=None))
+        self.assertFalse(path.exists())
+
+    def test_lxc_conf_written_atomically_without_leftover(self):
+        path = self.host.ct(202, "cores: 2\nmemory: 2048\n")
+        g, p = self.placed(202)
+        self.assertTrue(self.m._write_conf(p, g, run=None))
+        self.assertIn("lxc.cgroup2.cpuset.cpus:", path.read_text())
+        self.assertEqual(sorted(os.listdir(path.parent)), ["202.conf"])
+
+
 if __name__ == "__main__":
     unittest.main()

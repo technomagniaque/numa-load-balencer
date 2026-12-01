@@ -170,6 +170,7 @@ class Guest:
     pci: tuple[str, ...]
     tags: tuple[str, ...]
     mem_min_mb: int = 0            # plancher du ballooning (KVM), 0 si pas de ballooning
+    raw: str | None = None         # texte lu du .conf (None : invité construit en mémoire)
 
     @property
     def guaranteed_mb(self) -> int:
@@ -255,8 +256,16 @@ def with_pending(conf: dict, rest: list[str]) -> dict:
     return merged
 
 
-def load_guest(kind: str, path: str) -> Guest:
-    main, rest = split_conf(_read(path) or "")
+def load_guest(kind: str, path: str) -> Guest | None:
+    """Invité décrit par son .conf ; None s'il a disparu entre la liste et la lecture
+    (pct destroy / qm destroy pendant le passage). Une autre erreur de lecture remonte."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        log(f"{path} : supprimé pendant la lecture, ignoré")
+        return None
+    main, rest = split_conf(text)
     conf = with_pending(parse_main(main), rest)
     get = lambda k, d: (conf.get(k) or [d])[0]  # noqa: E731
     mem = int(re.search(r"(\d+)", get("memory", "512")).group(1))
@@ -269,14 +278,16 @@ def load_guest(kind: str, path: str) -> Guest:
     balloon = int(get("balloon", "0")) if kind == "qemu" else 0
     return Guest(kind, int(os.path.basename(path).split(".")[0]), path,
                  tuple(main), tuple(rest), conf, vcpus, mem,
-                 tuple(guest_pci(kind, conf)), tags, balloon if 0 < balloon < mem else 0)
+                 tuple(guest_pci(kind, conf)), tags, balloon if 0 < balloon < mem else 0, text)
 
 
 def load_guests() -> list[Guest]:
     guests = []
     for kind, sub in (("qemu", "qemu-server"), ("lxc", "lxc")):
         for path in sorted(glob.glob(f"{PVE}/{sub}/*.conf")):
-            guests.append(load_guest(kind, path))
+            g = load_guest(kind, path)
+            if g is not None:
+                guests.append(g)
     return guests
 
 
@@ -425,7 +436,8 @@ def lxc_new_conf(p: Placement, g: Guest) -> str | None:
     if p.policy == "bind":
         main.append(f"{LXC_MEMS}: {format_cpulist(p.node_ids)}")
     text = "\n".join(main + ([""] + list(g.rest) if g.rest else [])) + "\n"
-    return None if text == (_read(g.path) or "") else text
+    on_disk = g.raw if g.raw is not None else (_read(g.path) or "")
+    return None if text == on_disk else text
 
 
 def _run(cmd: list[str]) -> bool:
@@ -483,8 +495,31 @@ def _write_conf(p: Placement, g: Guest, run) -> bool | None:
     text = lxc_new_conf(p, g)
     if text is None:
         return False
-    with open(g.path, "w", encoding="utf-8") as fh:  # pmxcfs : écriture directe
-        fh.write(text)
+    return True if _replace_lxc_conf(g, text) else None
+
+
+def _replace_lxc_conf(g: Guest, text: str) -> bool:
+    """Réécrit le .conf d'un conteneur, seulement s'il n'a pas changé depuis sa lecture.
+
+    Les clés lxc.* brutes ne passent pas par « pct set » : on écrit le fichier.
+    1. Le contenu actuel doit être celui lu en début de passage : sinon le conteneur
+       a été modifié (pct set, interface web) ou supprimé entre-temps, et l'écrire
+       effacerait ce changement, ou recréerait la config d'un conteneur détruit.
+    2. Fichier temporaire puis renommage, comme PVE::Tools::file_set_contents :
+       un lecteur (pct start) ne voit jamais un fichier vide ou à moitié écrit."""
+    if g.raw is not None and _read(g.path) != g.raw:
+        log(f"lxc {g.vmid}: config modifiée ou supprimée pendant le passage, non réécrite")
+        return False
+    tmp = f"{g.path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, g.path)
+    except OSError as exc:
+        log(f"lxc {g.vmid}: échec écriture {g.path} : {exc}")
+        if os.path.exists(tmp):
+            os.unlink(tmp)   # notre propre fichier temporaire, jamais la config
+        return False
     return True
 
 
