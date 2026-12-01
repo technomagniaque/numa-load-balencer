@@ -719,13 +719,16 @@ def main(argv: list[str] | None = None) -> int:
         for g, _ in selected:
             print(f"{g.kind:<4} {g.vmid:>6}  {actual_state(g)}")
         return 0
-    ok = all([apply_one(p, g, args.live) for g, p in selected if p.nodes])
+    applied = {g.vmid: apply_one(p, g, args.live) for g, p in selected if p.nodes}
+    ok = all(applied.values())
     if args.live:
         changed, skipped = apply_pci_irqs(nodes, pairs)
         if changed or skipped:
             extra = f" ({skipped} managées ignorées)" if skipped else ""
             log(f"IRQ PCIe : {changed} mise(s) à jour{extra}")
-    moves = {str(g.vmid): (before, p.node_ids) for g, p in selected if p.nodes
+    # seuls les déplacements réellement écrits comptent : un invité verrouillé ou un
+    # « qm set » en échec n'a pas bougé (pas de délai ni de nœud d'origine à retenir)
+    moves = {str(g.vmid): (before, p.node_ids) for g, p in selected if applied.get(g.vmid)
              for before in [current_nodes(g, nodes)] if before not in ((), p.node_ids)}
     boots = {str(g.vmid): boot_id(g) for g, _ in selected}
     st.save(STATE, st.record_moves(state if state is not None else saved, moves, boots, now))

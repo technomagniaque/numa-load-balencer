@@ -157,5 +157,28 @@ class PveConfRaces(PveBase):
         self.assertEqual(sorted(os.listdir(path.parent)), ["202.conf"])
 
 
+class MovesOnlyWhenApplied(PveBase):
+    """Un déplacement non écrit (invité verrouillé, qm set en échec) n'est pas retenu."""
+
+    CT = ("cores: 2\nmemory: 2048\ntags: numa-auto\n"
+          "lxc.cgroup2.cpuset.cpus: 24-25\nlxc.cgroup2.cpuset.mems: 3\n")
+
+    def run_apply(self):
+        with redirect_stderr(io.StringIO()):
+            return self.m.main(["apply", "--sample", "0", "--rebalance"])
+
+    def test_failed_apply_records_no_move(self):
+        self.host.ct(300, self.CT + "lock: backup\n")
+        self.assertEqual(self.run_apply(), 1)
+        self.assertNotIn("moved", self.m.st.load(self.m.STATE).get("300", {}))
+
+    def test_successful_apply_records_move(self):
+        self.host.ct(300, self.CT)
+        self.assertEqual(self.run_apply(), 0)
+        entry = self.m.st.load(self.m.STATE)["300"]
+        self.assertIn("moved", entry)
+        self.assertEqual(entry["home"], [3])
+
+
 if __name__ == "__main__":
     unittest.main()

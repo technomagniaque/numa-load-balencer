@@ -290,12 +290,12 @@ def main(argv: Optional[List[str]] = None, run: xen.Runner = xen.run_cmd) -> int
     elif args.cmd == "status":
         show_status(selected, run)
     else:
-        results = [apply_one(vm, p, args.live, run) for vm, p in selected if p.nodes]
-        moves = {vm.uuid: (before, p.node_ids) for vm, p in selected if p.nodes and vm.mask
+        applied = {vm.uuid: apply_one(vm, p, args.live, run) for vm, p in selected if p.nodes}
+        moves = {vm.uuid: (before, p.node_ids) for vm, p in selected if applied.get(vm.uuid) and vm.mask
                  for before in [core.nodes_of_cpus(vm.mask, nodes)] if before != p.node_ids}
         boots = {vm.uuid: boot_id(vm) for vm, _ in selected}
         st.save(STATE, st.record_moves(state if state is not None else saved, moves, boots, now))
-        return 0 if all(results) else 1
+        return 0 if all(applied.values()) else 1
     return 0
 
 
