@@ -7,6 +7,15 @@ Before=libvirt-guests.service
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/kvm-numa-place apply --live
+# Un virsh / xe / qm bloqué ne doit pas figer le service pour toujours : le timer
+# ne relance pas une unité encore en cours. Un passage normal dure ~ --sample (10 s).
+TimeoutStartSec=5min
+# Durcissement sans effet sur ce que fait l'outil (pas de setuid, de temps réel, de
+# changement de personnalité). Ignoré, avec un avertissement, par les vieux systemd.
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=multi-user.target
