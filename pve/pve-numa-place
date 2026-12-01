@@ -456,32 +456,42 @@ def _qemu_pid(vmid: int) -> str | None:
     return pid if pid and os.path.isdir(f"{PROC}/{pid}") else None
 
 
-def apply_live(p: Placement, g: Guest, run=None) -> None:
+def apply_live(p: Placement, g: Guest, run=None) -> bool:
+    """Applique le placement à l'invité en marche. Rend False si une étape a échoué
+    alors que l'invité tourne toujours (un invité arrêté pendant le passage n'est
+    pas une erreur : il sera placé par sa config au prochain démarrage)."""
     run = run or _run  # résolu à l'appel (remplaçable en test)
     cpus, mems = format_cpulist(p.cpus), format_cpulist(p.node_ids)
     if g.kind == "qemu":
         pid = _qemu_pid(g.vmid)
         if not pid:
-            return
-        run(["taskset", "-a", "-cp", cpus, pid])
+            return True
+        gone = lambda: not os.path.isdir(f"{PROC}/{pid}")  # noqa: E731
+        ok = True
+        if not linux.threads_pinned(pid, p.cpus, PROC):   # déjà en place : pas de fork
+            ok = run(["taskset", "-a", "-cp", cpus, pid]) or gone()
         if g.pci:  # VFIO verrouille la RAM de l'invité : pas de migration à chaud
             log(f"{g.vmid}: RAM figée par VFIO, déplacée au prochain démarrage")
         elif p.policy == "bind" and shutil.which("migratepages"):
-            run(["migratepages", pid, "all", mems])
-        return
+            ok = (run(["migratepages", pid, "all", mems]) or gone()) and ok
+        return bool(ok)
     cg = f"{SYSFS}/fs/cgroup/lxc/{g.vmid}"
-    if os.path.isdir(cg):
-        _write_cg(f"{cg}/cpuset.cpus", cpus)
-        if p.policy == "bind":
-            _write_cg(f"{cg}/cpuset.mems", mems)  # cgroup v2 migre les pages
+    if not os.path.isdir(cg):
+        return True
+    ok = _write_cg(f"{cg}/cpuset.cpus", cpus)
+    if p.policy == "bind":
+        ok = _write_cg(f"{cg}/cpuset.mems", mems) and ok  # cgroup v2 migre les pages
+    return ok or not os.path.isdir(cg)
 
 
-def _write_cg(path: str, value: str) -> None:
+def _write_cg(path: str, value: str) -> bool:
     try:
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(value)
+        return True
     except OSError as exc:
         log(f"échec écriture {path} : {exc}")
+        return False
 
 
 def _write_conf(p: Placement, g: Guest, run) -> bool | None:
@@ -534,7 +544,7 @@ def apply_one(p: Placement, g: Guest, live: bool, run=None) -> bool:
     if changed:
         log(f"{g.kind} {g.vmid}: nœud(s) {format_cpulist(p.node_ids)} ({p.reason}, {p.policy})")
     if live:
-        apply_live(p, g, run)
+        return apply_live(p, g, run)
     return True
 
 

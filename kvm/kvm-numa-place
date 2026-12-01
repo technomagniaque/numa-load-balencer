@@ -156,9 +156,14 @@ def wanted_numatune(p: core.Placement) -> Tuple[str, str]:
 
 def apply_live(vm: Vm, p: core.Placement, run: linux.Runner) -> bool:
     cpus = core.format_cpulist(p.cpus)
-    ok = all(virsh(run, "vcpupin", vm.name, str(i), cpus, "--live") is not None
-             for i in range(vm.vcpus))
-    ok = virsh(run, "emulatorpin", vm.name, cpus, "--live") is not None and ok
+    pid = qemu_pid(vm)
+    ok = True
+    # tous les threads QEMU (vCPU et émulateur) déjà sur ces CPU : les vcpupin /
+    # emulatorpin ne changeraient rien, et coûteraient vcpus + 1 appels virsh par passage
+    if not (pid and linux.threads_pinned(pid, p.cpus, PROC)):
+        ok = all(virsh(run, "vcpupin", vm.name, str(i), cpus, "--live") is not None
+                 for i in range(vm.vcpus))
+        ok = virsh(run, "emulatorpin", vm.name, cpus, "--live") is not None and ok
     mode, nodeset = wanted_numatune(p)
     if vm.pci:
         log("{}: RAM figée par VFIO, placée au prochain démarrage".format(vm.name))

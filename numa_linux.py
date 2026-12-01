@@ -220,6 +220,23 @@ def irqbalance_running(proc: str = "/proc") -> bool:
     return False
 
 
+def threads_pinned(pid: str, cpus: Sequence[int], proc: str = "/proc") -> bool:
+    """Vrai si TOUS les threads du processus ont déjà exactement ces CPU permis.
+
+    Lu dans /proc/PID/task/*/status (Cpus_allowed_list) : évite de relancer à chaque
+    passage les commandes d'épinglage (taskset, virsh vcpupin…) sur une VM déjà en
+    place. Un thread disparu entre-temps (status illisible) compte comme non épinglé."""
+    tasks = glob.glob("{}/{}/task/*/status".format(proc, pid))
+    if not tasks:
+        return False
+    wanted = tuple(sorted(set(cpus)))
+    for status in tasks:
+        m = re.search(r"Cpus_allowed_list:\s*(\S+)", read(status) or "")
+        if not m or core.parse_cpulist(m.group(1)) != wanted:
+            return False
+    return True
+
+
 def apply_pci_irqs(irq_plan: Mapping[int, Tuple[int, ...]],
                    proc: str = "/proc") -> Tuple[int, int]:
     """Applique l'affinité d'IRQ planifiée (idempotent).

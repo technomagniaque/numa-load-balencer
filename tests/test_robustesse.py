@@ -202,6 +202,68 @@ class MovesOnlyWhenApplied(PveBase):
         self.assertEqual(entry["home"], [3])
 
 
+class LivePinningSkipsNoOps(PveBase):
+    """taskset / vcpupin ne sont relancés que si un thread n'a pas les bons CPU."""
+
+    VM = ("cores: 2\nmemory: 2048\nhostpci0: 0000:43:00.0\n"
+          "tags: numa-auto\naffinity: 16-23\n"
+          "numa: 1\nnuma0: cpus=0-1,hostnodes=2,memory=2048,policy=bind\n")
+
+    def threads(self, *allowed):
+        for tid, cpus in enumerate(allowed, start=4242):
+            write(self.root / "proc/4242/task/{}/status".format(tid),
+                  "Name:\tqemu\nCpus_allowed_list:\t{}\n".format(cpus))
+
+    def apply(self):
+        self.host.vm(100, self.VM)
+        write(self.root / "run/qemu-server/100.pid", "4242\n")
+        calls = []
+        g, p = self.placed(100)
+        with redirect_stderr(io.StringIO()):
+            ok = self.m.apply_one(p, g, live=True, run=lambda c: calls.append(c) or True)
+        return ok, calls
+
+    def test_all_threads_in_place_no_taskset(self):
+        self.threads("16-23", "16-23", "16-23")
+        self.assertEqual(self.apply(), (True, []))
+
+    def test_one_thread_elsewhere_reapplies(self):
+        self.threads("16-23", "0-63")
+        ok, calls = self.apply()
+        self.assertEqual(calls, [["taskset", "-a", "-cp", "16-23", "4242"]])
+
+    def test_taskset_failure_is_reported_unless_vm_stopped(self):
+        self.host.vm(100, self.VM)
+        write(self.root / "run/qemu-server/100.pid", "4242\n")
+        (self.root / "proc/4242").mkdir(parents=True)
+        g, p = self.placed(100)
+        with redirect_stderr(io.StringIO()):
+            self.assertFalse(self.m.apply_live(p, g, run=lambda c: False))
+
+            def stops(cmd):
+                (self.root / "proc/4242").rmdir()      # la VM s'arrête pendant taskset
+                return False
+            self.assertTrue(self.m.apply_live(p, g, run=stops))
+
+    def test_kvm_skips_vcpupin_when_threads_in_place(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        r710_sysfs(root)
+        k = load_script("knp_pin", NUMA_DIR / "kvm/kvm-numa-place", {})
+        k.SYSFS, k.PROC, k.PIDS = str(root / "sys"), str(root / "proc"), str(root / "run")
+        v = FakeVirsh({"web": domain("web", 2)}, running=("web",))
+        nodes = k.linux.read_topology(k.SYSFS)
+        (vm, p), = k.build_plan(nodes, k.load_vms(v), spread=True)
+        write(root / "run/web.pid", "77\n")
+        for tid in (77, 78, 79):
+            write(root / "proc/77/task/{}/status".format(tid),
+                  "Cpus_allowed_list:\t{}\n".format(k.core.format_cpulist(p.cpus)))
+        with redirect_stderr(io.StringIO()):
+            self.assertTrue(k.apply_live(vm, p, v))
+        self.assertFalse([c for c in v.calls if c[0] in ("vcpupin", "emulatorpin")])
+
+
 class StateFile(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
