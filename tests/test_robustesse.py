@@ -66,6 +66,24 @@ class VirshFailures(unittest.TestCase):
         self.assertFalse([c for c in v.calls if c[0] == "define"])
         self.assertFalse(os.path.exists(self.m.STATE))
 
+    def test_kvm_leaves_irqs_alone_when_irqbalance_runs(self):
+        """Parité avec pve-numa-place : pas de bataille avec irqbalance."""
+        dev = self.root / "sys/bus/pci/devices/0000:05:00.0"
+        write(dev / "msi_irqs/40", "")
+        write(self.root / "proc/irq/40/smp_affinity_list", "0-23\n")
+        write(self.root / "run/gpu.pid", "4242\n")
+        (self.root / "proc/4242").mkdir(parents=True)
+        write(self.root / "proc/77/comm", "irqbalance\n")
+        v = FakeVirsh({"gpu": __import__("test_kvm").GPU}, running=("gpu",))
+        nodes = self.m.linux.read_topology(self.m.SYSFS)
+        pairs = self.m.build_plan(nodes, self.m.load_vms(v), spread=True)
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.m.apply_pci_irqs(nodes, pairs), (0, 0))
+        self.assertIn("irqbalance", err.getvalue())
+        self.assertEqual((self.root / "proc/irq/40/smp_affinity_list").read_text(), "0-23\n")
+        (self.root / "proc/77/comm").write_text("bash\n")
+        self.assertEqual(self.m.apply_pci_irqs(nodes, pairs)[0], 1)   # sans irqbalance : écrite
+
 
 class XeFailures(unittest.TestCase):
     def setUp(self):
