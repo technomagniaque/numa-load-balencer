@@ -254,7 +254,11 @@ def main(argv: Optional[List[str]] = None, run: linux.Runner = linux.run_cmd) ->
     if len(nodes) < 2:
         log("un seul nœud NUMA visible : rien à faire (vérifiez le BIOS, ex. NPS/interleaving)")
         return 0
-    vms, now = load_vms(run), time.time()
+    try:
+        vms, now = load_vms(run), time.time()
+    except lv.LibvirtError as exc:
+        log("arrêt, rien n'est modifié : {}".format(exc))
+        return 1
     host, saved = st.cached(st.load(STATE), HOST_KEY, now, HOST_MAX_AGE,
                             lambda: host_memory(nodes, vms))
     log("hôte : " + " ".join("N{}={}M".format(k, v) for k, v in sorted(host.items())))

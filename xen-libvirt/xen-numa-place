@@ -158,7 +158,11 @@ def main(argv: Optional[List[str]] = None, run: xen.Runner = xen.run_cmd) -> int
     if len(nodes) < 2:
         log("un seul nœud NUMA visible : rien à faire (vérifiez le BIOS, ex. NPS/interleaving)")
         return 0
-    vms, now = load_vms(run), time.time()
+    try:
+        vms, now = load_vms(run), time.time()
+    except lv.LibvirtError as exc:
+        log("arrêt, rien n'est modifié : {}".format(exc))
+        return 1
     # RAM du dom0 réservée dans le calcul (Xen ne la déplace pas), relue au plus 1 fois/h
     dom0, saved = xen.dom0_memory_cached(run, st.load(STATE), now)
     log("dom0 : " + xen.format_memory(dom0))

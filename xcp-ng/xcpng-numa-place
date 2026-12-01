@@ -79,8 +79,17 @@ class Vm(NamedTuple):
 
 # ---------------------------------------------------------------- lecture xe
 
+class XeError(RuntimeError):
+    """xe a échoué : le plan serait calculé sur des valeurs inventées."""
+
+
 def xe_get(run: xen.Runner, uuid: str, param: str) -> str:
-    return (run(["xe", "vm-param-get", "uuid=" + uuid, "param-name=" + param]) or "").strip()
+    """Valeur d'un paramètre de VM. Un échec de xe lève XeError : une VM lue à moitié
+    (1 vCPU, 0 Mo par défaut) serait placée, et son mask appliqué, sur des valeurs fausses."""
+    out = run(["xe", "vm-param-get", "uuid=" + uuid, "param-name=" + param])
+    if out is None:
+        raise XeError("xe vm-param-get {} de la VM {} a échoué".format(param, uuid))
+    return out.strip()
 
 
 def xe_map(run: xen.Runner, uuid: str, param: str) -> Dict[str, str]:
@@ -141,10 +150,19 @@ def load_vm(run: xen.Runner, uuid: str) -> Vm:
 
 
 def load_vms(run: xen.Runner = xen.run_cmd) -> List[Vm]:
-    uuids = (run(["xe", "vm-list", "is-control-domain=false", "is-a-snapshot=false",
-                  "is-a-template=false", "--minimal"]) or "").strip()
-    hosts = [h for h in (run(["xe", "host-list", "--minimal"]) or "").strip().split(",") if h]
+    listed = run(["xe", "vm-list", "is-control-domain=false", "is-a-snapshot=false",
+                  "is-a-template=false", "--minimal"])
+    host_list = run(["xe", "host-list", "--minimal"])
+    if listed is None or host_list is None:
+        raise XeError("liste des VM ou des hôtes illisible (xe vm-list / host-list)")
+    uuids = listed.strip()
+    hosts = [h for h in host_list.strip().split(",") if h]
     host = this_host_uuid()
+    if len(hosts) > 1 and not host:
+        # sans l'UUID de cet hôte, aucune VM du pool ne serait reconnue comme locale :
+        # l'outil ne ferait rien, en silence
+        raise XeError("INSTALLATION_UUID introuvable dans {} (pool de {} hôtes)".format(
+            INVENTORY, len(hosts)))
     return [load_vm(run, u) for u in filter(None, uuids.split(","))
             if _on_this_host(run, u, host, len(hosts) <= 1)]
 
@@ -252,7 +270,11 @@ def main(argv: Optional[List[str]] = None, run: xen.Runner = xen.run_cmd) -> int
     if len(nodes) < 2:
         log("un seul nœud NUMA visible : rien à faire (vérifiez le BIOS, ex. NPS/interleaving)")
         return 0
-    vms, now = load_vms(run), time.time()
+    try:
+        vms, now = load_vms(run), time.time()
+    except XeError as exc:
+        log("arrêt, rien n'est modifié : {}".format(exc))
+        return 1
     # RAM du dom0 réservée dans le calcul (Xen ne la déplace pas), relue au plus 1 fois/h
     dom0, saved = xen.dom0_memory_cached(run, st.load(STATE), now)
     log("dom0 : " + xen.format_memory(dom0))

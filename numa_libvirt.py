@@ -22,6 +22,14 @@ MEM_UNITS = {"b": 1, "bytes": 1, "KiB": 2**10, "k": 2**10, "MiB": 2**20, "M": 2*
 Virsh = Callable[..., Optional[str]]   # virsh("dumpxml", "vm") -> sortie, None si échec
 
 
+class LibvirtError(RuntimeError):
+    """virsh n'a pas pu lire un domaine ou la liste des domaines : le plan serait faux.
+
+    On n'invente jamais une VM (1 vCPU, 0 Mo) à la place d'une définition illisible :
+    elle serait placée, voire redéfinie, à partir de valeurs fausses. Le passage
+    s'arrête en erreur ; le suivant réessaie (ex. VM supprimée entre-temps)."""
+
+
 class Domain(NamedTuple):
     name: str
     xml: str                   # définition persistante (--inactive)
@@ -97,7 +105,9 @@ def mem_bytes(elem: Optional[ET.Element]) -> int:
 
 
 def load_domain(virsh: Virsh, name: str, sysfs: str) -> Domain:
-    text = virsh("dumpxml", "--inactive", name) or "<domain/>"
+    text = virsh("dumpxml", "--inactive", name)
+    if not text:
+        raise LibvirtError("définition de « {} » illisible (virsh dumpxml)".format(name))
     root = ET.fromstring(text)
     vcpu = root.find("vcpu")
     total = mem_bytes(root.find("memory"))
@@ -120,7 +130,10 @@ def load_domain(virsh: Virsh, name: str, sysfs: str) -> Domain:
 
 
 def load_domains(virsh: Virsh, sysfs: str, exclude: Tuple[str, ...] = ("Domain-0",)) -> List[Domain]:
-    names = (virsh("list", "--all", "--name") or "").split()
+    listed = virsh("list", "--all", "--name")
+    if listed is None:
+        raise LibvirtError("liste des domaines illisible (virsh list)")
+    names = listed.split()
     return [load_domain(virsh, n, sysfs) for n in names if n not in exclude]
 
 
