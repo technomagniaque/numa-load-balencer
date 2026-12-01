@@ -109,8 +109,12 @@ if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
 fi
 if [ "$1" = purge ]; then
-    rm -f /var/lib/numa-place/{state}
-    rmdir /var/lib/numa-place 2>/dev/null || true
+    # l'état et son verrou (numa_state.locked) : sans le verrou, le dossier n'est jamais vide
+    rm -f /var/lib/numa-place/{state} /var/lib/numa-place/{state}.lock
+    # partagé entre pve-, xen- et kvm-numa-place : retiré seulement s'il est vide
+    if [ -d /var/lib/numa-place ] && [ -z "$(ls -A /var/lib/numa-place)" ]; then
+        rmdir /var/lib/numa-place
+    fi
 fi
 exit 0
 """.format(state=tool.split("-")[0] + "-state.json"),
@@ -122,8 +126,8 @@ def packages() -> List[Package]:
         "numa-place-common", "python3 (>= 3.6)", "",
         "placement NUMA des VM — calcul commun\n"
         " Calcul du placement NUMA (nœuds contigus, passthrough PCI, ballooning,\n"
-        " équilibrage sur la charge CPU réelle) partagé par pve-numa-place et\n"
-        " xen-numa-place.",
+        " équilibrage sur la charge CPU réelle) partagé par pve-numa-place,\n"
+        " xen-numa-place et kvm-numa-place.",
         tuple(File(LIB + "/" + m, read(m)) for m in COMMON_MODULES) + doc("numa-place-common"),
         {})
     pve = Package(
@@ -200,7 +204,7 @@ def stored_gzip(data: bytes, mtime: int) -> bytes:
 def changelog(pkg: Package, version: str, mtime: int) -> File:
     date = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(mtime))
     text = ("{name} ({v}) unstable; urgency=medium\n\n"
-            "  * Release {v}, see the GitHub releases page.\n\n"
+            "  * Release {v}, see {home}/releases\n\n"
             " -- {who}  {date}\n").format(name=pkg.name, v=version, home=HOMEPAGE,
                                             who=MAINTAINER, date=date)
     # paquet « natif » (version sans révision Debian) : changelog.gz, pas changelog.Debian.gz
@@ -281,8 +285,10 @@ def git_version() -> str:
         desc = subprocess.check_output(
             ["git", "-C", REPO, "describe", "--tags", "--match", "numa-place-v*"],
             universal_newlines=True, stderr=subprocess.DEVNULL).strip()
-    except (OSError, subprocess.CalledProcessError):
-        return "0.0.0"
+    except (OSError, subprocess.CalledProcessError) as exc:
+        # pas de version inventée (0.0.0) : un paquet mal numéroté passerait inaperçu
+        sys.exit("version introuvable (git describe --tags --match 'numa-place-v*' : {}) ; "
+                 "passer --version X.Y.Z".format(exc))
     parts = desc[len("numa-place-v"):].split("-")
     return parts[0] if len(parts) == 1 else "{}+{}.{}".format(parts[0], parts[1], parts[2])
 

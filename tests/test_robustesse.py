@@ -324,5 +324,15 @@ class XlFailure(unittest.TestCase):
         self.assertIn("xl info", err.getvalue())
 
 
+class PackagingVersion(unittest.TestCase):
+    def test_no_tag_no_version_is_an_error(self):
+        sys.path.insert(0, str(NUMA_DIR / "packaging"))
+        import build_deb
+        with unittest.mock.patch("subprocess.check_output", side_effect=OSError("git absent")):
+            with self.assertRaises(SystemExit) as cm:
+                build_deb.git_version()
+        self.assertIn("--version", str(cm.exception.code))
+
+
 if __name__ == "__main__":
     unittest.main()

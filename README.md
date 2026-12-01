@@ -90,6 +90,10 @@ Construction locale, sans dpkg. Même commit → mêmes `.deb` au bit près, que
 python3 packaging/build_deb.py --out dist
 ```
 
+Sans `--version`, la version vient du dernier tag `numa-place-v*` (`git describe`) ; hors d'un clone
+avec ses tags (archive, clone superficiel), la construction s'arrête et demande `--version X.Y.Z`
+plutôt que de produire des paquets numérotés `0.0.0`.
+
 ```bash
 gh release download numa-place-vX.Y.Z -p SHA256SUMS -D dist && git checkout numa-place-vX.Y.Z && \
   SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python3 packaging/build_deb.py --version X.Y.Z --out dist && \
