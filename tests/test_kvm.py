@@ -4,7 +4,6 @@ Dell R710 : 2 Xeon Westmere 6 cœurs SMT2, numérotation entrelacée des sockets
     python3 -m unittest discover -s tests -v
 """
 import io
-import os
 import sys
 import tempfile
 import unittest
