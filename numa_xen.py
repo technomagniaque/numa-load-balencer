@@ -111,9 +111,15 @@ def domain_memory(run: Runner = run_cmd) -> Dict[int, Dict[int, int]]:
 
 
 def domain_cpu_times(run: Runner = run_cmd, by_name: bool = False) -> Dict[str, float]:
-    """Temps CPU cumulé (s) de chaque domaine, par domid (ou par nom), depuis « xl list »."""
+    """Temps CPU cumulé (s) de chaque domaine, par domid (ou par nom), depuis « xl list ».
+
+    Un échec de « xl list » lève XlError : toutes les VM sembleraient sinon arrêtées
+    (0 pCPU), et la charge réelle serait remplacée par une valeur inventée."""
+    text = run(["xl", "list"])
+    if text is None:
+        raise XlError("« xl list » a échoué : charge CPU des domaines inconnue")
     out = {}  # type: Dict[str, float]
-    for line in (run(["xl", "list"]) or "").splitlines()[1:]:
+    for line in text.splitlines()[1:]:
         parts = line.rsplit(None, 5)  # le nom peut contenir des espaces
         if len(parts) == 6 and parts[1].isdigit():
             try:

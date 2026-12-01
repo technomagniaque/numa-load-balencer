@@ -158,23 +158,42 @@ def cached(state: Mapping[str, Mapping[str, object]], key: str, now: float, max_
     return value, out
 
 
+def prune(state: Mapping[str, Mapping[str, object]], keys: Iterable[str]) -> State:
+    """Oublie les invités qui n'existent plus (clés absentes de « keys »).
+
+    Sans cela, le fichier d'état grossit à chaque invité créé puis détruit, et un
+    identifiant réutilisé (VMID Proxmox, nom libvirt) hériterait de la charge, du
+    délai et du nœud d'origine de la RAM de l'ancien invité. Les entrées internes
+    (« __host__ », « __dom0__ ») sont gardées."""
+    keep = set(keys)
+    return {k: dict(v) for k, v in state.items() if k in keep or k.startswith("__")}
+
+
 def measure(read_times: Callable[[], Dict[str, float]], seconds: float,
             sleep: Optional[Callable[[float], None]] = None,
-            clock: Optional[Callable[[], float]] = None) -> Dict[str, float]:
+            clock: Optional[Callable[[], float]] = None,
+            keys: Iterable[str] = ()) -> Dict[str, float]:
     """pCPU consommés par invité : écart de temps CPU cumulé sur « seconds » secondes.
 
-    read_times() rend {clé: secondes CPU cumulées} ; un invité absent d'une des
-    deux lectures (démarré ou arrêté entre-temps) est ignoré. Aucun invité en
-    marche à la 1re lecture : le résultat serait {} de toute façon, on n'attend
-    donc pas (au démarrage de l'hôte, le service passe avant les invités et ne
-    retarde plus leur démarrage de « seconds » secondes)."""
+    read_times() rend {clé: secondes CPU cumulées} des invités en marche. Un invité
+    présent aux deux lectures est mesuré. Les autres ne reçoivent jamais une valeur
+    inventée :
+      - démarré pendant la mesure (absent de la 1re lecture) : pas de mesure ;
+      - compteur revenu en arrière (invité redémarré pendant la mesure) : pas de mesure ;
+      - parmi « keys », absent de la 2e lecture (arrêté) : 0.0, c'est la vraie valeur.
+    Sans mesure, l'appelant garde la moyenne lissée précédente. Aucun invité en
+    marche à la 1re lecture : on n'attend pas (au démarrage de l'hôte, le service
+    passe avant les invités et ne retarde plus leur démarrage de « seconds » secondes)."""
     sleep = sleep or time.sleep
     clock = clock or time.monotonic
     first, t0 = read_times(), clock()
     if not first:
-        return {}
+        return {k: 0.0 for k in keys}
     sleep(seconds)
     second, t1 = read_times(), clock()
     elapsed = max(t1 - t0, 1e-6)
-    return {k: round(max(second[k] - first[k], 0.0) / elapsed, 3)
-            for k in second if k in first}
+    out = {k: 0.0 for k in keys if k not in second}
+    for k, now_s in second.items():
+        if k in first and now_s >= first[k]:
+            out[k] = round((now_s - first[k]) / elapsed, 3)
+    return out

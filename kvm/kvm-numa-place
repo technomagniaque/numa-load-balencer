@@ -93,11 +93,15 @@ def parse_domstats(text: str) -> Dict[str, float]:
 
 
 def measure_usage(run: linux.Runner, vms: List[Vm], seconds: float) -> Dict[str, float]:
-    """pCPU consommés par chaque VM pendant « seconds » secondes (0 si arrêtée)."""
+    """pCPU consommés par chaque VM pendant « seconds » secondes : 0 si elle est
+    arrêtée, absente si elle a démarré ou redémarré pendant la mesure. Un échec de
+    virsh lève LibvirtError : toutes les VM sembleraient sinon consommer 0 pCPU."""
     def read_times() -> Dict[str, float]:
-        return parse_domstats(virsh(run, "domstats", "--cpu-total", "--list-active") or "")
-    used = st.measure(read_times, seconds)
-    return {vm.name: used.get(vm.name, 0.0) for vm in vms}
+        text = virsh(run, "domstats", "--cpu-total", "--list-active")
+        if text is None:
+            raise lv.LibvirtError("charge CPU illisible (virsh domstats)")
+        return parse_domstats(text)
+    return st.measure(read_times, seconds, keys=[vm.name for vm in vms])
 
 
 def host_memory(nodes: List[core.Node], vms: List[Vm]) -> Dict[int, int]:
@@ -282,7 +286,11 @@ def _main(args: argparse.Namespace, run: linux.Runner) -> int:
     log("hôte : " + " ".join("N{}={}M".format(k, v) for k, v in sorted(host.items())))
     state = None
     if args.sample > 0 and args.cmd != "status":
-        state = st.smooth(saved, measure_usage(run, vms, args.sample))
+        try:
+            state = st.smooth(saved, measure_usage(run, vms, args.sample))
+        except lv.LibvirtError as exc:
+            log("arrêt, rien n'est modifié : {}".format(exc))
+            return 1
     pairs = build_plan(nodes, vms, args.cores_only, args.rebalance, host, state, now,
                        spread=not args.smt_share)
     selected = [(vm, p) for vm, p in pairs if not args.vms or vm.name in args.vms]
@@ -301,7 +309,8 @@ def _main(args: argparse.Namespace, run: linux.Runner) -> int:
     moves = {vm.name: (before, p.node_ids) for vm, p in selected if applied.get(vm.name) and vm.cpuset
              for before in [core.nodes_of_cpus(vm.cpuset, nodes)] if before != p.node_ids}
     boots = {vm.name: vm.domid for vm, _ in selected}
-    saved_ok = st.save(STATE, st.record_moves(state if state is not None else saved, moves, boots, now))
+    new_state = st.record_moves(state if state is not None else saved, moves, boots, now)
+    saved_ok = st.save(STATE, st.prune(new_state, (vm.name for vm in vms)))
     return 0 if all(applied.values()) and saved_ok else 1
 
 

@@ -196,9 +196,18 @@ def boot_id(vm: Vm) -> str:
 
 
 def measure_usage(run: xen.Runner, vms: List[Vm], seconds: float) -> Dict[str, float]:
-    """pCPU consommés par chaque VM pendant « seconds » secondes (0 si arrêtée)."""
-    times = st.measure(lambda: xen.domain_cpu_times(run), seconds)
-    return {vm.uuid: times.get(str(vm.domid), 0.0) if vm.domid else 0.0 for vm in vms}
+    """pCPU consommés par chaque VM pendant « seconds » secondes : 0 si elle est
+    arrêtée, absente si elle a démarré ou redémarré pendant la mesure (« xl list »
+    est indexé par domid)."""
+    times = st.measure(lambda: xen.domain_cpu_times(run), seconds,
+                       keys=[str(vm.domid) for vm in vms if vm.domid])
+    out = {}  # type: Dict[str, float]
+    for vm in vms:
+        if not vm.domid:
+            out[vm.uuid] = 0.0
+        elif str(vm.domid) in times:
+            out[vm.uuid] = times[str(vm.domid)]
+    return out
 
 
 def build_plan(nodes: List[core.Node], pci_nodes: Dict[str, int], vms: List[Vm],
@@ -289,7 +298,11 @@ def _main(args: argparse.Namespace, run: xen.Runner) -> int:
     log("dom0 : " + xen.format_memory(dom0))
     state = None
     if args.sample > 0 and args.cmd != "status":
-        state = st.smooth(saved, measure_usage(run, vms, args.sample))
+        try:
+            state = st.smooth(saved, measure_usage(run, vms, args.sample))
+        except xen.XlError as exc:
+            log("arrêt, rien n'est modifié : {}".format(exc))
+            return 1
     pairs = build_plan(nodes, pci_nodes, vms, args.cores_only, args.rebalance, dom0, state, now,
                        spread=not args.smt_share)
     selected = [(vm, p) for vm, p in pairs
@@ -303,7 +316,8 @@ def _main(args: argparse.Namespace, run: xen.Runner) -> int:
         moves = {vm.uuid: (before, p.node_ids) for vm, p in selected if applied.get(vm.uuid) and vm.mask
                  for before in [core.nodes_of_cpus(vm.mask, nodes)] if before != p.node_ids}
         boots = {vm.uuid: boot_id(vm) for vm, _ in selected}
-        saved_ok = st.save(STATE, st.record_moves(state if state is not None else saved, moves, boots, now))
+        new_state = st.record_moves(state if state is not None else saved, moves, boots, now)
+        saved_ok = st.save(STATE, st.prune(new_state, (vm.uuid for vm in vms)))
         return 0 if all(applied.values()) and saved_ok else 1
     return 0
 

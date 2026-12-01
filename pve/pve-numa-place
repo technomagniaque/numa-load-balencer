@@ -372,11 +372,11 @@ def cpu_seconds(g: Guest) -> float | None:
 
 
 def measure_usage(guests: list[Guest], seconds: float) -> dict[str, float]:
-    """pCPU consommés par chaque invité pendant « seconds » secondes (0 si arrêté)."""
+    """pCPU consommés par chaque invité pendant « seconds » secondes : 0 s'il est
+    arrêté, absent s'il a démarré ou redémarré pendant la mesure (numa_state.measure)."""
     def read() -> dict[str, float]:
         return {str(g.vmid): s for g in guests if (s := cpu_seconds(g)) is not None}
-    used = st.measure(read, seconds)
-    return {str(g.vmid): used.get(str(g.vmid), 0.0) for g in guests}
+    return st.measure(read, seconds, keys=[str(g.vmid) for g in guests])
 
 
 # ---------------------------------------------------------------- application
@@ -746,7 +746,8 @@ def _main(args: argparse.Namespace) -> int:
     moves = {str(g.vmid): (before, p.node_ids) for g, p in selected if applied.get(g.vmid)
              for before in [current_nodes(g, nodes)] if before not in ((), p.node_ids)}
     boots = {str(g.vmid): boot_id(g) for g, _ in selected}
-    saved_ok = st.save(STATE, st.record_moves(state if state is not None else saved, moves, boots, now))
+    new_state = st.record_moves(state if state is not None else saved, moves, boots, now)
+    saved_ok = st.save(STATE, st.prune(new_state, (str(g.vmid) for g in guests)))
     return 0 if ok and saved_ok else 1
 
 
