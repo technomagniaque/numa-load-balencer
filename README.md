@@ -105,7 +105,7 @@ gh release download numa-place-vX.Y.Z -p SHA256SUMS -D dist && git checkout numa
 Copier le dépôt sur l'hôte, puis, selon la plateforme (`pve`, `xcp-ng` ou `xen-libvirt`) :
 
 ```bash
-install -d /usr/local/lib/numa-place && install -m644 numa_core.py numa_state.py numa_xen.py /usr/local/lib/numa-place/
+install -d /usr/local/lib/numa-place && install -m644 numa_core.py numa_state.py numa_linux.py numa_libvirt.py numa_xen.py /usr/local/lib/numa-place/
 ```
 
 ```bash
@@ -122,7 +122,7 @@ pve-numa-place plan
 pve-numa-place apply
 ```
 
-Automatique (au démarrage, avant les invités, puis toutes les 10 min) :
+Automatique (au démarrage, avant les invités, puis toutes les 30 s ; un passage dure ~ `--sample` s) :
 
 ```bash
 cp pve/pve-numa-place.service pve/pve-numa-place.timer /etc/systemd/system/ && systemctl enable --now pve-numa-place.timer pve-numa-place.service
