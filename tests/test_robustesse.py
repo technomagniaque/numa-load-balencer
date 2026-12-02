@@ -327,6 +327,9 @@ class XlFailure(unittest.TestCase):
         with self.assertRaises(xen.XlError):
             xen.read_topology(lambda cmd: None)
         m = load_script("xnp_xl", NUMA_DIR / "xcp-ng/xcpng-numa-place", {})
+        tmp = tempfile.TemporaryDirectory()      # jamais le vrai /var/lib/numa-place
+        self.addCleanup(tmp.cleanup)
+        m.STATE = os.path.join(tmp.name, "state.json")
         with redirect_stderr(io.StringIO()) as err:
             self.assertEqual(m.main(["apply"], run=lambda cmd: None), 1)
         self.assertIn("xl info", err.getvalue())
