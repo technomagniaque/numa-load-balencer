@@ -157,11 +157,88 @@ def host_pci_devices(sysfs: str = "/sys", exclude: Iterable[str] = ()) -> List[s
     return out
 
 
+# Classes PCI dont les IRQ justifient des cœurs réservés : stockage (0x01) et réseau (0x02).
+IRQ_CLASSES = ("0x01", "0x02")
+
+
+def pci_numa_node(addr: str, sysfs: str = "/sys") -> int:
+    """Nœud NUMA du complexe PCIe de la carte (-1 : inconnu ou IOH partagé)."""
+    try:
+        return int((read("{}/bus/pci/devices/{}/numa_node".format(sysfs, addr)) or "-1").strip())
+    except ValueError:
+        return -1
+
+
+def pci_class(addr: str, sysfs: str = "/sys") -> str:
+    return (read("{}/bus/pci/devices/{}/class".format(sysfs, addr)) or "").strip().lower()
+
+
+def irq_affinity(irq: int, proc: str = "/proc") -> Tuple[int, ...]:
+    raw = read("{}/irq/{}/smp_affinity_list".format(proc, irq))
+    return tuple(core.parse_cpulist(raw)) if raw and raw.strip() else ()
+
+
+def per_cpu_queues(addr: str, cpus: Iterable[int], sysfs: str = "/sys",
+                   proc: str = "/proc") -> bool:
+    """Vrai si la carte a une file d'IRQ par CPU, posée par le noyau (blk-mq : NVMe,
+    megaraid_sas, mpt3sas…). Ces IRQ « managées » refusent toute écriture (EIO), et
+    elles sont déjà au bon endroit : la fin d'une E/S arrive sur le cœur qui l'a lancée.
+    Signature : chaque CPU de l'hôte est seul dans l'affinité d'au moins une IRQ."""
+    wanted = set(cpus)
+    singles = set()
+    for irq in pci_irqs(addr, sysfs):
+        aff = irq_affinity(irq, proc)
+        if len(aff) == 1:
+            singles.add(aff[0])
+    return bool(wanted) and wanted <= singles
+
+
+def host_irq_nodes(cpus: Iterable[int], sysfs: str = "/sys", proc: str = "/proc",
+                   exclude: Iterable[str] = ()) -> Dict[int, Tuple[str, ...]]:
+    """Nœuds qui portent une carte réseau ou stockage pilotée par l'hôte dont les IRQ
+    sont déplaçables : {nœud: (adresses…)}. Ce sont les sockets où l'on verrouille des
+    cœurs pour les IRQ. Lu à chaque passage : une carte ajoutée ou déplacée est vue."""
+    cpus = tuple(cpus)
+    out = {}  # type: Dict[int, List[str]]
+    for addr in host_pci_devices(sysfs, exclude):
+        if not pci_class(addr, sysfs).startswith(IRQ_CLASSES):
+            continue
+        nid = pci_numa_node(addr, sysfs)
+        if nid < 0 or per_cpu_queues(addr, cpus, sysfs, proc):
+            continue
+        out.setdefault(nid, []).append(addr)
+    return {nid: tuple(addrs) for nid, addrs in sorted(out.items())}
+
+
+def host_irq_cores_setting(environ: Optional[Mapping[str, str]] = None) -> int:
+    """Cœurs réservés aux IRQ réseau / stockage par socket qui porte ces cartes.
+    Variable PNP_HOST_IRQ_CORES (fichier /etc/default/<outil>) ; 0 = désactivé."""
+    raw = (os.environ if environ is None else environ).get("PNP_HOST_IRQ_CORES", "").strip()
+    if not raw:
+        return core.HOST_IRQ_CORES
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        print("numa-place: PNP_HOST_IRQ_CORES={!r} invalide, valeur par défaut {}".format(
+            raw, core.HOST_IRQ_CORES), file=sys.stderr)
+        return core.HOST_IRQ_CORES
+
+
+def irq_nodes(nodes: Sequence[core.Node], shared_ioh: bool, host_irq_cores: int,
+              sysfs: str = "/sys", proc: str = "/proc") -> Optional[Tuple[int, ...]]:
+    """Sockets à verrouiller pour les IRQ de l'hôte. None sur IOH partagé (toutes les
+    cartes à numa_node = -1 : règle du R710) ou si le verrouillage est désactivé."""
+    if shared_ioh or host_irq_cores <= 0:
+        return None
+    return tuple(host_irq_nodes([c for n in nodes for c in n.cpus], sysfs, proc))
+
+
 def plan_pci_irqs(nodes: Sequence[core.Node],
                   pci_placements: Mapping[str, Tuple[int, ...]],
                   shared_ioh: bool,
                   sysfs: str = "/sys",
-                  host_irq_cpus: Optional[Tuple[int, ...]] = None) -> Dict[int, Tuple[int, ...]]:
+                  host_irq_cpus: Optional[Tuple[int, ...]] = None,
+                  proc: str = "/proc") -> Dict[int, Tuple[int, ...]]:
     """Calcule l'affinité cible (/proc/irq/<n>/smp_affinity_list) des IRQ PCIe.
 
     - Chaque carte en passthrough (pci_placements[addr] = CPU exacts de sa VM) voit
@@ -173,7 +250,10 @@ def plan_pci_irqs(nodes: Sequence[core.Node],
         si `host_irq_cpus == ()`, aucun cœur libre hors VM n'existe : on n'envoie
         pas d'IRQ hôte sur un cœur de VM ;
       * si `host_irq_cpus is None` et `shared_ioh=True`, repli sur les sockets sans
-        VM passthrough.
+        VM passthrough ;
+      * une carte rattachée à un socket (numa_node >= 0) va sur les cœurs réservés de
+        SON socket quand il en a, sinon sur l'ensemble des cœurs réservés ;
+      * les files « une par CPU » posées par le noyau (NVMe, megaraid…) sont laissées.
     """
     out = {}  # type: Dict[int, Tuple[int, ...]]
 
@@ -202,12 +282,18 @@ def plan_pci_irqs(nodes: Sequence[core.Node],
             target_host_cpus = tuple(sorted(c for n in host_nodes for c in n.cpus))
 
     if target_host_cpus:
+        all_cpus = tuple(c for n in nodes for c in n.cpus)
+        by_node = {n.id: tuple(c for c in target_host_cpus if c in set(n.cpus)) for n in nodes}
         for addr in host_pci_devices(sysfs, exclude=pci_placements.keys()):
+            # carte d'un socket précis : les cœurs réservés DE CE socket s'il en a
+            targets = by_node.get(pci_numa_node(addr, sysfs)) or target_host_cpus
             irqs = pci_irqs(addr, sysfs)
+            if len(irqs) > 1 and per_cpu_queues(addr, all_cpus, sysfs, proc):
+                continue  # files par CPU du noyau : déjà locales, et non modifiables
             for i, irq in enumerate(irqs):
                 if irq in out:  # ne jamais écraser une IRQ VFIO
                     continue
-                out[irq] = (target_host_cpus[i % len(target_host_cpus)],) if len(irqs) > 1 else target_host_cpus
+                out[irq] = (targets[i % len(targets)],) if len(irqs) > 1 else targets
     return out
 
 
