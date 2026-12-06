@@ -29,6 +29,7 @@ j-ième thread de chaque cœur ; une VM reçoit une seule voie, donc au plus un 
 par cœur, et ses vCPU ne se disputent jamais un cœur. Sans SMT il n'y a qu'une voie :
 le comportement est celui d'un placement par nœud entier.
 """
+import math
 from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 MEM_FIT = 0.98  # part max de la RAM d'un nœud qu'on accepte de lier (policy bind)
@@ -184,7 +185,7 @@ def nodes_of_cpus(cpus: Iterable[int], nodes: Sequence[Node]) -> Tuple[int, ...]
 class _Ctx(object):
     """Topologie, charge courante et options d'un calcul de placement.
 
-    load[nid] = [Mo de RAM, pCPU sur le nœud, [pCPU par voie SMT]]"""
+    load[nid] = [Mo de RAM, pCPU sur le nœud, [pCPU par voie SMT], vCPU engagés]"""
 
     def __init__(self, nodes: Sequence[Node], cores_only: bool, spread: bool,
                  reserved_mb: Optional[Dict[int, int]],
@@ -195,8 +196,8 @@ class _Ctx(object):
         self.pci_dies = set(pci_dies or ())
         self.cores_only = cores_only
         self.spread = spread and any(smt_width(n) > 1 for n in nodes)
-        self.load = {n.id: [float((reserved_mb or {}).get(n.id, 0)), 0.0, [0.0] * smt_width(n)]
-                     for n in nodes}  # type: Dict[int, list]
+        self.load = {n.id: [float((reserved_mb or {}).get(n.id, 0)), 0.0, [0.0] * smt_width(n),
+                            0.0] for n in nodes}  # type: Dict[int, list]
 
     def fit_capacity(self, node: Node) -> int:
         """vCPU qu'un nœud peut accueillir pour UNE VM (une voie = un thread par cœur)."""
@@ -297,7 +298,28 @@ def _peak(req: Request, win: Tuple[Node, ...], ctx: _Ctx, lane: int = -1) -> flo
     return max((_lane_load(ctx, n, lane) + share) / len(lane_cpus(n, lane)) for n in win)
 
 
-def _score(req: Request, win: Tuple[Node, ...], ctx: _Ctx, lane: int) -> float:
+def _score(req: Request, win: Tuple[Node, ...], ctx: _Ctx,
+           lane: int) -> Tuple[float, float, float]:
+    """Le CPU décide, la RAM départage (elle est déjà une limite : voir _mem_fits).
+
+    1. charge CPU mesurée du nœud le plus chargé, arrondie au pCPU près (un écart
+       de moins d'un pCPU est du bruit, comme MOVE_GAIN) ;
+    2. vCPU engagés : à charge mesurée égale (machine au repos), les cœurs promis ;
+    3. part de RAM occupée.
+    Une somme RAM + CPU enverrait tout sur le nœud qui a le plus de barrettes quand
+    les nœuds sont inégaux (64 Go / 16 Go), en laissant les cœurs de l'autre vides."""
+    k = len(win)
+    unit = min(len(lane_cpus(n, lane)) if lane >= 0 else ctx.node_capacity(n) for n in win)
+    cpu = math.floor(_peak(req, win, ctx, lane) * unit + 1e-9) / unit
+    vcpus = max((ctx.load[n.id][3] + req.vcpus / k) / ctx.node_capacity(n) for n in win)
+    mem = sum((ctx.load[n.id][0] + req.mem_mb / k) / n.mem_mb for n in win) / k
+    return cpu, vcpus, mem
+
+
+def _score_overflow(req: Request, win: Tuple[Node, ...], ctx: _Ctx, lane: int) -> float:
+    """Aucun nœud ne peut tenir la RAM en bind : elle débordera (policy preferred).
+    La RAM redevient alors un critère à part entière, à poids égal avec le CPU, pour
+    viser le nœud où le débordement sera le plus faible (ancien calcul, inchangé)."""
     k = len(win)
     mem = sum((ctx.load[n.id][0] + req.mem_mb / k) / n.mem_mb for n in win) / k
     return mem + _peak(req, win, ctx, lane)
@@ -325,7 +347,8 @@ def _best(req: Request, cands: List[Tuple[Node, ...]], ctx: _Ctx, reason: str,
     # fenêtres alignées d'abord (0-1, 2-3…) : évite d'isoler des nœuds seuls
     aligned = [w for w in pool if _position(w[0], ctx.nodes) % len(w) == 0] or pool
     options = [(w, j) for w in aligned for j in _lanes_for(req, w, ctx, lane_hint)]
-    win, lane = min(options, key=lambda o: (_score(req, o[0], ctx, o[1]), o[0][0].id, o[1]))
+    score = _score if fitting else _score_overflow
+    win, lane = min(options, key=lambda o: (score(req, o[0], ctx, o[1]), o[0][0].id, o[1]))
     # avec ballooning, la RAM peut regonfler au-delà du nœud : jamais de liaison stricte
     policy = "bind" if fitting and not req.elastic else "preferred"
     span = "" if len(win) == 1 else ", {} nœuds contigus".format(len(win))
@@ -474,6 +497,7 @@ def _add_load(ctx: _Ctx, req: Request, ids: Sequence[int], lane: int) -> None:
         share = cpu_weight(req) / len(ids)
         entry[0] += req.mem_mb / len(ids)
         entry[1] += share
+        entry[3] += req.vcpus / len(ids)
         per_lane = entry[2]
         if lane >= 0:
             per_lane[lane % len(per_lane)] += share
@@ -499,6 +523,16 @@ def measured_load(reqs: Sequence[Request]) -> Dict[int, float]:
     return out
 
 
+def _choices(req: Request, nodes: Sequence[Node], ctx: _Ctx) -> int:
+    """Fenêtres de nœuds où la RAM de l'invité tient : les plus contraints sont placés
+    d'abord (une VM de 32 Go qui n'entre que sur le nœud de 64 Go passe avant celle
+    de 14 Go qui entre partout). Nœuds égaux : même nombre pour tous, ordre inchangé."""
+    k = nodes_needed(req, nodes, ctx.cores_only or ctx.spread)
+    if k is None:
+        return 0
+    return sum(1 for w in windows(nodes, k) if _mem_fits(req, w, ctx))
+
+
 def plan(nodes: Sequence[Node], reqs: Sequence[Request], cores_only: bool = False,
          rebalance: bool = False, reserved_mb: Optional[Dict[int, int]] = None,
          spread: bool = False) -> Dict[str, Placement]:
@@ -517,6 +551,7 @@ def plan(nodes: Sequence[Node], reqs: Sequence[Request], cores_only: bool = Fals
     # d'abord les ancres (carte, VM chaudes), puis les plus gros consommateurs :
     # les petites VM sont jugées contre la charge réelle déjà posée
     order = sorted(reqs, key=lambda r: (not is_pci(r), not is_hot(r), not kept(r),
+                                        _choices(r, nodes, ctx),
                                         -cpu_weight(r), -r.vcpus, -r.mem_mb, r.key))
     out = {}  # type: Dict[str, Placement]
     for r in order:
@@ -549,6 +584,7 @@ def isolate_vm_cores(
     passthrough_keys: Iterable[str] = (),
     host_irq_cores: int = HOST_IRQ_CORES,
     manual_vm_cpus: Optional[Dict[str, Tuple[int, ...]]] = None,
+    irq_nodes: Optional[Iterable[int]] = None,
 ) -> Tuple[Dict[str, Placement], Tuple[int, ...]]:
     """Attribue des cœurs précis à chaque VM KVM et réserve des cœurs dédiés aux IRQ hôtes.
 
@@ -561,6 +597,11 @@ def isolate_vm_cores(
       - plusieurs VM KVM sur un même socket reçoivent des cœurs disjoints dès que
         la capacité du socket le permet (pour envoyer les IRQ VFIO de chaque VM
         strictement sur SES propres cœurs).
+
+    `irq_nodes` (machines à un complexe PCIe par socket) : nœuds qui portent des cartes
+    réseau / stockage de l'hôte. Chacun garde alors `host_irq_cores` cœurs pour les IRQ
+    de SES cartes, même si ses VM KVM doivent se serrer sur les cœurs restants (il en
+    reste toujours au moins un). Sans `irq_nodes` (IOH partagé), règle du R710 ci-dessus.
     """
     vms = set(vm_keys)
     pt = set(passthrough_keys)
@@ -608,6 +649,12 @@ def isolate_vm_cores(
 
     non_pt = [n.id for n in sorted(nodes, key=lambda x: x.id) if n.id not in pt_nodes]
     remaining = max(0, host_irq_cores)
+    if irq_nodes is not None:
+        # un complexe PCIe par socket : verrouiller sur le socket de chaque carte
+        for nid in sorted(set(irq_nodes) & set(free_manual)):
+            take = min(remaining, len(free_manual[nid]) - 1)
+            reserved_idx[nid].extend(free_manual[nid][:max(0, take)])
+        remaining = 0
     # Priorité 1 : sockets SANS VM passthrough (marge maximale d'abord)
     for nid in sorted(non_pt, key=lambda i: (-slack[i], i)):
         if remaining <= 0 or slack[nid] <= 0:
@@ -618,7 +665,7 @@ def isolate_vm_cores(
 
     # Priorité 2 : si aucun cœur n'a pu être réservé sur les sockets sans passthrough
     # (ex. tous les sockets portent une VM passthrough), prendre des cœurs libres hors VM KVM
-    if remaining == max(0, host_irq_cores):
+    if remaining and remaining == max(0, host_irq_cores):
         others = [n.id for n in sorted(nodes, key=lambda x: x.id) if n.id in pt_nodes]
         for nid in sorted(others, key=lambda i: (-slack[i], i)):
             if remaining <= 0 or slack[nid] <= 0:

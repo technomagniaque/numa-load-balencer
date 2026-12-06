@@ -6,6 +6,8 @@ Before=libvirt-guests.service
 
 [Service]
 Type=oneshot
+# Réglages facultatifs (ex. PNP_HOST_IRQ_CORES=2) ; absent = valeurs par défaut
+EnvironmentFile=-/etc/default/kvm-numa-place
 ExecStart=/usr/local/sbin/kvm-numa-place apply --live
 # Un virsh / xe / qm bloqué ne doit pas figer le service pour toujours : le timer
 # ne relance pas une unité encore en cours. Un passage normal dure ~ --sample (10 s).

@@ -65,6 +65,9 @@ HOST_MAX_AGE = 300.0       # recalculée toutes les 5 min (numa_maps de chaque V
 NODENAME = os.environ.get("PNP_NODENAME") or socket.gethostname().split(".")[0]
 
 TAG_AUTO = "numa-auto"
+
+HOST_IRQ_CORES = linux.host_irq_cores_setting()   # /etc/default/pve-numa-place
+_AUTO = object()   # « à lire dans /sys » pour irq_nodes
 TAG_MANUAL = "numa-manual"
 LXC_CPUS = "lxc.cgroup2.cpuset.cpus"
 LXC_MEMS = "lxc.cgroup2.cpuset.mems"
@@ -624,13 +627,36 @@ def actual_state(g: Guest) -> str:
 
 # ---------------------------------------------------------------- CLI
 
+def irq_nodes_for(nodes: list[Node], shared_ioh: bool) -> tuple[int, ...] | None:
+    """Sockets à verrouiller pour les IRQ réseau / stockage de l'hôte.
+
+    None sur IOH partagé (toutes les cartes à numa_node = -1 : règle du R710).
+    Sinon, les nœuds qui portent une telle carte aux IRQ déplaçables, lus dans /sys."""
+    return linux.irq_nodes(nodes, shared_ioh, HOST_IRQ_CORES, SYSFS, PROC)
+
+
+def _resolve(nodes: list[Node], shared_ioh: bool | None,
+             irq_nodes: object) -> tuple[bool, tuple[int, ...] | None]:
+    if shared_ioh is None:
+        shared_ioh = linux.shared_pci_ioh(SYSFS)
+    if irq_nodes is _AUTO:
+        irq_nodes = irq_nodes_for(nodes, shared_ioh)
+    return shared_ioh, irq_nodes  # type: ignore[return-value]
+
+
+def _isolates(shared_ioh: bool, irq_nodes: tuple[int, ...] | None) -> bool:
+    return HOST_IRQ_CORES > 0 and (shared_ioh or bool(irq_nodes))
+
+
 def _isolate_on_shared_ioh(
     nodes: list[Node],
     guests: list[Guest],
     placements: dict[str, Placement],
+    irq_nodes: tuple[int, ...] | None = None,
 ) -> tuple[dict[str, Placement], tuple[int, ...]]:
-    """Sur IOH PCIe unique partagé, isole les cœurs de chaque VM KVM (hors LXC)
-    et réserve core.HOST_IRQ_CORES cœurs dédiés aux IRQ PCIe hôtes."""
+    """Isole les cœurs de chaque VM KVM (hors LXC) et réserve HOST_IRQ_CORES cœurs
+    aux IRQ PCIe hôtes : sur le socket de chaque carte (irq_nodes), sinon règle de
+    l'IOH partagé."""
     vm_keys = {str(g.vmid) for g in guests if g.kind == "qemu"}
     pt_keys = {str(g.vmid) for g in guests if g.kind == "qemu" and has_passthrough(g)}
     vcpus_by_key = {str(g.vmid): g.vcpus for g in guests}
@@ -641,20 +667,21 @@ def _isolate_on_shared_ioh(
     }
     return core.isolate_vm_cores(
         nodes, placements, vcpus_by_key, vm_keys, pt_keys,
-        host_irq_cores=core.HOST_IRQ_CORES, manual_vm_cpus=manual_vm_cpus,
+        host_irq_cores=HOST_IRQ_CORES, manual_vm_cpus=manual_vm_cpus,
+        irq_nodes=irq_nodes,
     )
 
 
 def build_plan(nodes: list[Node], guests: list[Guest], cores_only: bool = False,
                rebalance: bool = False, state: st.State | None = None,
                now: float = 0.0, reserved_mb: dict[int, int] | None = None,
-               spread: bool = False, shared_ioh: bool | None = None) -> list[tuple[Guest, Placement]]:
-    if shared_ioh is None:
-        shared_ioh = linux.shared_pci_ioh(SYSFS)
+               spread: bool = False, shared_ioh: bool | None = None,
+               irq_nodes: object = _AUTO) -> list[tuple[Guest, Placement]]:
+    shared_ioh, irq_nodes = _resolve(nodes, shared_ioh, irq_nodes)
     reqs = [to_request(g, nodes, state, now, shared_ioh) for g in guests]
     placements = core.plan(nodes, reqs, cores_only, rebalance, reserved_mb, spread)
-    if shared_ioh:
-        placements, _ = _isolate_on_shared_ioh(nodes, guests, placements)
+    if _isolates(shared_ioh, irq_nodes):
+        placements, _ = _isolate_on_shared_ioh(nodes, guests, placements, irq_nodes)
     return [(g, placements[str(g.vmid)]) for g in sorted(guests, key=lambda g: g.vmid)]
 
 
@@ -676,18 +703,21 @@ def pci_irq_targets(pairs: list[tuple[Guest, Placement]],
 
 
 def host_irq_cpus_for(nodes: list[Node], pairs: list[tuple[Guest, Placement]],
-                      shared_ioh: bool | None = None) -> tuple[int, ...] | None:
-    """Cœurs dédiés aux IRQ PCIe hôtes (jamais partagés avec une VM KVM) sur IOH partagé."""
-    if not (linux.shared_pci_ioh(SYSFS) if shared_ioh is None else shared_ioh):
+                      shared_ioh: bool | None = None,
+                      irq_nodes: object = _AUTO) -> tuple[int, ...] | None:
+    """Cœurs dédiés aux IRQ PCIe hôtes (jamais partagés avec une VM KVM)."""
+    shared_ioh, irq_nodes = _resolve(nodes, shared_ioh, irq_nodes)
+    if not _isolates(shared_ioh, irq_nodes):
         return None
     guests = [g for g, _ in pairs]
     placements = {str(g.vmid): p for g, p in pairs}
-    _, host_cpus = _isolate_on_shared_ioh(nodes, guests, placements)
+    _, host_cpus = _isolate_on_shared_ioh(nodes, guests, placements, irq_nodes)
     return host_cpus
 
 
 def apply_pci_irqs(nodes: list[Node], pairs: list[tuple[Guest, Placement]],
-                   shared_ioh: bool | None = None) -> tuple[int, int]:
+                   shared_ioh: bool | None = None,
+                   irq_nodes: object = _AUTO) -> tuple[int, int]:
     """Dirige les IRQ VFIO vers les cœurs exacts de leur VM et (sur IOH partagé)
     les IRQ PCIe hôtes non-passthrough vers les cœurs dédiés sans VM KVM."""
     if linux.irqbalance_running(PROC):
@@ -696,22 +726,21 @@ def apply_pci_irqs(nodes: list[Node], pairs: list[tuple[Guest, Placement]],
         log("IRQ PCIe : irqbalance tourne, affinités d'IRQ NON appliquées "
             "(arrêter irqbalance pour que pve-numa-place les gère)")
         return 0, 0
-    if shared_ioh is None:
-        shared_ioh = linux.shared_pci_ioh(SYSFS)
+    shared_ioh, irq_nodes = _resolve(nodes, shared_ioh, irq_nodes)
     targets = pci_irq_targets(pairs, running_only=True)
-    host_cpus = host_irq_cpus_for(nodes, pairs, shared_ioh) if shared_ioh else None
+    host_cpus = host_irq_cpus_for(nodes, pairs, shared_ioh, irq_nodes)
     if not targets and not host_cpus:
         return 0, 0
-    irq_plan = linux.plan_pci_irqs(nodes, targets, shared_ioh, SYSFS, host_irq_cpus=host_cpus)
+    irq_plan = linux.plan_pci_irqs(nodes, targets, shared_ioh, SYSFS,
+                                   host_irq_cpus=host_cpus, proc=PROC)
     return linux.apply_pci_irqs(irq_plan, PROC)
 
 
 def show_pci_irq_plan(nodes: list[Node], pairs: list[tuple[Guest, Placement]],
-                      shared_ioh: bool | None = None) -> None:
-    if shared_ioh is None:
-        shared_ioh = linux.shared_pci_ioh(SYSFS)
+                      shared_ioh: bool | None = None, irq_nodes: object = _AUTO) -> None:
+    shared_ioh, irq_nodes = _resolve(nodes, shared_ioh, irq_nodes)
     targets = pci_irq_targets(pairs, running_only=False)
-    host_cpus = host_irq_cpus_for(nodes, pairs, shared_ioh) if shared_ioh else None
+    host_cpus = host_irq_cpus_for(nodes, pairs, shared_ioh, irq_nodes)
     if not targets and host_cpus is None:
         return
     parts: list[str] = []
@@ -721,7 +750,7 @@ def show_pci_irq_plan(nodes: list[Node], pairs: list[tuple[Guest, Placement]],
             for addr, cpus in sorted(targets.items())
         )
         parts.append(f"vfio: {per_vm}")
-    if shared_ioh:
+    if _isolates(shared_ioh, irq_nodes):
         if host_cpus:
             hnodes = format_cpulist(core.nodes_of_cpus(host_cpus, nodes))
             parts.append(f"hôte non-passthrough->cpus {format_cpulist(host_cpus)} (nœud {hnodes})")
@@ -777,12 +806,13 @@ def _main(args: argparse.Namespace) -> int:
         state = st.smooth(saved, measure_usage(guests, args.sample))
     # topologie PCI (tous les périphériques de /sys) lue une seule fois par passage
     shared_ioh = linux.shared_pci_ioh(SYSFS)
+    irq_nodes = irq_nodes_for(nodes, shared_ioh)   # une seule lecture de /sys par passage
     pairs = build_plan(nodes, guests, args.cores_only, args.rebalance, state, now, host,
-                       spread=not args.smt_share, shared_ioh=shared_ioh)
+                       spread=not args.smt_share, shared_ioh=shared_ioh, irq_nodes=irq_nodes)
     selected = [(g, p) for g, p in pairs if not args.vmids or g.vmid in args.vmids]
     if args.cmd == "plan":
         show_plan(selected, state)
-        show_pci_irq_plan(nodes, pairs, shared_ioh)
+        show_pci_irq_plan(nodes, pairs, shared_ioh, irq_nodes)
         return 0
     if args.cmd == "status":
         for g, _ in selected:
@@ -793,7 +823,7 @@ def _main(args: argparse.Namespace) -> int:
                for g, p in selected if p.nodes}
     ok = all(applied.values())
     if args.live:
-        changed, skipped = apply_pci_irqs(nodes, pairs, shared_ioh)
+        changed, skipped = apply_pci_irqs(nodes, pairs, shared_ioh, irq_nodes)
         if changed or skipped:
             extra = f" ({skipped} managées ignorées)" if skipped else ""
             log(f"IRQ PCIe : {changed} mise(s) à jour{extra}")

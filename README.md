@@ -7,7 +7,12 @@ la P40 (`0000:61:00.0`) est sur le nœud 3. Sortie réelle de `xl info -n` : `te
 Place les vCPU **et** la mémoire de chaque VM/CT sur le(s) même(s) nœud(s) NUMA :
 
 - invité avec passthrough (GPU, VF SR-IOV) → nœud de la carte ;
-- invité sans passthrough → nœud le moins chargé (RAM + vCPU), puis conservé ;
+- invité sans passthrough → nœud le moins chargé **en CPU parmi ceux où sa RAM tient** (liaison
+  stricte, `MEM_FIT`), la part de RAM ne départageant qu'à charge égale ; puis conservé. Les nœuds
+  de RAM inégale (barrettes réparties inégalement, ex. 64 Go / 16 Go) sont ainsi tous utilisés :
+  un invité qui tient sur le petit nœud y va quand ses cœurs sont libres. Les invités qui ne
+  tiennent que sur peu de nœuds sont placés en premier. Si la RAM ne tient **nulle part**, elle
+  redevient un critère à poids égal avec le CPU, pour viser le plus faible débordement ;
 - invité plus grand qu'un nœud → plusieurs nœuds **contigus**, alignés (0-1, 2-3) ;
 - **SMT : jamais deux threads d'un même cœur dans une VM** (par défaut). Chaque nœud est découpé en
   « voies » : la voie *j* réunit le *j*-ième thread de chaque cœur, et une VM reçoit une seule voie.
@@ -19,6 +24,17 @@ Place les vCPU **et** la mémoire de chaque VM/CT sur le(s) même(s) nœud(s) NU
 - `--cores-only` : un nœud contient ses cœurs physiques (8), pas ses threads (16) ;
   une VM à 16 vCPU prend alors 2 nœuds contigus ;
 - invités épinglés à la main, ou marqués `numa-manual` → non modifiés, mais comptés dans la charge.
+- **cœurs verrouillés pour les IRQ réseau et stockage, socket par socket** (Proxmox et KVM) : à
+  chaque passage, l'outil lit le nœud (`numa_node`) de chaque carte réseau (classe `0x02`) ou
+  stockage (`0x01`) pilotée par l'hôte. Chaque socket qui en porte garde `PNP_HOST_IRQ_CORES`
+  cœurs (2 par défaut) : aucune VM KVM n'y est épinglée, et les IRQ de chaque carte vont sur les
+  cœurs réservés **de son socket**. Les conteneurs LXC gardent tout leur socket. Les files « une
+  par CPU » posées par le noyau (NVMe, megaraid_sas, mpt3sas… : IRQ managées, chaque CPU seul dans
+  l'affinité d'une file) sont reconnues et laissées telles quelles : elles refusent l'écriture, et
+  la fin d'une E/S arrive déjà sur le cœur qui l'a lancée. Sur un IOH PCIe unique partagé (cartes
+  à `numa_node = -1`, ex. Intel 5520 du R710), règle d'origine : cœurs pris sur le socket sans VM
+  passthrough. Réglage : `PNP_HOST_IRQ_CORES=N` dans `/etc/default/pve-numa-place` (ou
+  `/etc/default/kvm-numa-place`) ; `0` désactive le verrouillage.
 - **équilibrage sur la charge réelle** : à chaque passage (toutes les 30 s), la consommation CPU
   de chaque invité est mesurée (`--sample 10` s) et lissée dans `/var/lib/numa-place/*-state.json`.
   Une VM « chaude » (≥ 50 % de ses vCPU et ≥ 2 pCPU) garde ses nœuds ; une petite VM dont les nœuds
@@ -53,7 +69,8 @@ La topologie n'est jamais supposée : elle est lue sur l'hôte.
 | Xen / XCP-ng (`xl info -n`) | CPU → (cœur, socket, nœud), RAM par nœud, nœud de chaque carte PCI |
 
 Testé (tests unitaires) sur : EPYC Zen 1 (4 nœuds, SMT désactivé ou SMT2), Dell R710 2× Xeon Westmere
-6 cœurs SMT2 (numérotation entrelacée des sockets), Xeon Phi SMT4 avec nœud MCDRAM sans CPU,
+6 cœurs SMT2 (numérotation entrelacée des sockets), Dell R730 2× Xeon E5-2680 v3 12 cœurs sans SMT
+avec RAM inégale (64 Go / 16 Go) et un complexe PCIe par socket (réseau + RAID sur l'un, NVMe sur l'autre), Xeon Phi SMT4 avec nœud MCDRAM sans CPU,
 SMT8, cœurs hybrides, ARM sans SMT. Sous Xen sur ARM, la topologie NUMA n'est fournie que par les
 versions récentes de Xen : sans `cpu_topology`, l'outil voit un seul nœud et ne fait rien.
 
