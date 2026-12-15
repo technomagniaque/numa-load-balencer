@@ -111,17 +111,31 @@ def host_memory(nodes: List[core.Node], vms: List[Vm]) -> Dict[int, int]:
 
 # ---------------------------------------------------------------- placement
 
+def current_policy(vm: Vm) -> str:
+    """Politique mémoire actuelle : 'bind' (strict), 'preferred', ou ''."""
+    tune = lv.numatune_of(vm)
+    if not tune:
+        return ""
+    return "bind" if tune[0] == "strict" else ("preferred" if tune[0] == "preferred" else "")
+
+
 def to_request(vm: Vm, nodes: List[core.Node], state: Optional[st.State] = None,
-               now: float = 0.0, pci_shared: bool = False) -> core.Request:
+               now: float = 0.0, pci_shared: bool = False,
+               policy_cooldown_s: Optional[float] = None) -> core.Request:
     found = (linux.pci_node(a, SYSFS) for a in vm.pci)
     cards = tuple(n for n in found if n is not None)
     current = core.nodes_of_cpus(vm.cpuset, nodes) if vm.cpuset else ()
     usage = st.usage(state, vm.name) if state is not None else None
     cooling = state is not None and st.in_cooldown(state, vm.name, now)
+    if policy_cooldown_s is None:
+        policy_cooldown_s = linux.policy_cooldown_setting()
+    policy_cooldown_s = max(0.0, float(policy_cooldown_s))
+    p_cooling = state is not None and st.in_policy_cooldown(state, vm.name, now, policy_cooldown_s)
     home = st.home(state, vm.name, vm.domid) if state is not None else ()
     return core.Request(vm.name, vm.vcpus, vm.guaranteed_mb, cards, current,
                         vm.mode == "auto", lv.is_manual(vm), vm.elastic, usage, cooling, home,
-                        core.lane_of(vm.cpuset, nodes), bool(vm.pci), pci_shared)
+                        core.lane_of(vm.cpuset, nodes), bool(vm.pci), pci_shared,
+                        current_policy(vm), p_cooling)
 
 
 HOST_IRQ_CORES = linux.host_irq_cores_setting()   # /etc/default/kvm-numa-place
@@ -162,10 +176,15 @@ def build_plan(nodes: List[core.Node], vms: List[Vm], cores_only: bool = False,
                rebalance: bool = False, reserved_mb: Optional[Dict[int, int]] = None,
                state: Optional[st.State] = None, now: float = 0.0,
                spread: bool = False, shared_ioh: Optional[bool] = None,
-               irq_nodes: object = _AUTO) -> List[Tuple[Vm, core.Placement]]:
+               irq_nodes: object = _AUTO,
+               mem_hysteresis_mb: Optional[float] = None,
+               policy_cooldown_s: Optional[float] = None) -> List[Tuple[Vm, core.Placement]]:
     shared_ioh, irq_nodes = _resolve(nodes, shared_ioh, irq_nodes)
-    reqs = [to_request(vm, nodes, state, now, shared_ioh) for vm in vms]
-    placements = core.plan(nodes, reqs, cores_only, rebalance, reserved_mb, spread)
+    if mem_hysteresis_mb is None:
+        mem_hysteresis_mb = linux.mem_hysteresis_setting()
+    reqs = [to_request(vm, nodes, state, now, shared_ioh, policy_cooldown_s) for vm in vms]
+    placements = core.plan(nodes, reqs, cores_only, rebalance, reserved_mb, spread,
+                           mem_hysteresis_mb=mem_hysteresis_mb)
     if _isolates(shared_ioh, irq_nodes):
         placements, _ = _isolate_on_shared_ioh(nodes, vms, placements, irq_nodes)
     return [(vm, placements[vm.name]) for vm in sorted(vms, key=lambda v: v.name)]
@@ -296,6 +315,11 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
                     help="autorise deux threads d'un même cœur dans une VM (défaut : jamais)")
     ap.add_argument("--sample", type=float, default=10.0, metavar="S",
                     help="mesure la charge CPU réelle pendant S secondes (0 : nominale)")
+    ap.add_argument("--mem-hysteresis", type=float, default=None, metavar="MIO",
+                    help="marge mémoire (Mio) avant bind <-> preferred (défaut : {})".format(core.MEM_HYSTERESIS_MB))
+    ap.add_argument("--policy-cooldown", type=float, default=None, metavar="S",
+                    help="délai minimal (s) par invité entre changements de politique (défaut : {})".format(st.POLICY_COOLDOWN_S))
+    ap.add_argument("--version", action="version", version="%(prog)s {}".format(core.VERSION))
     return ap.parse_args(argv)
 
 
@@ -329,7 +353,9 @@ def _main(args: argparse.Namespace, run: linux.Runner) -> int:
     shared_ioh = linux.shared_pci_ioh(SYSFS)   # tout /sys/bus/pci : une lecture par passage
     irq_nodes = linux.irq_nodes(nodes, shared_ioh, HOST_IRQ_CORES, SYSFS, PROC)
     pairs = build_plan(nodes, vms, args.cores_only, args.rebalance, host, state, now,
-                       spread=not args.smt_share, shared_ioh=shared_ioh, irq_nodes=irq_nodes)
+                       spread=not args.smt_share, shared_ioh=shared_ioh, irq_nodes=irq_nodes,
+                       mem_hysteresis_mb=args.mem_hysteresis,
+                       policy_cooldown_s=args.policy_cooldown)
     selected = [(vm, p) for vm, p in pairs if not args.vms or vm.name in args.vms]
     if args.cmd == "plan":
         show_plan(selected, state)
@@ -337,6 +363,10 @@ def _main(args: argparse.Namespace, run: linux.Runner) -> int:
     if args.cmd == "status":
         show_status(selected)
         return 0
+    before_state = {
+        vm.name: (core.nodes_of_cpus(vm.cpuset, nodes) if vm.cpuset else (), current_policy(vm))
+        for vm, _ in selected
+    }
     ram_moved = set()  # type: Set[str]
     applied = {vm.name: apply_one(vm, p, args.live, run, ram_moved)
                for vm, p in selected if p.nodes}
@@ -346,10 +376,17 @@ def _main(args: argparse.Namespace, run: linux.Runner) -> int:
             extra = " ({} managées ignorées)".format(skipped) if skipped else ""
             log("IRQ PCIe : {} mise(s) à jour{}".format(changed, extra))
     moves = {vm.name: (before, p.node_ids) for vm, p in selected if applied.get(vm.name) and vm.cpuset
-             for before in [core.nodes_of_cpus(vm.cpuset, nodes)] if before != p.node_ids}
+             for before, _ in [before_state[vm.name]] if before != p.node_ids}
+    policy_changes = [
+        vm.name for vm, p in selected if applied.get(vm.name)
+        for before_nodes, before_pol in [before_state[vm.name]]
+        if before_nodes == p.node_ids and before_pol in ("bind", "preferred")
+        and p.policy in ("bind", "preferred") and p.policy != before_pol
+    ]
     boots = {vm.name: vm.domid for vm, _ in selected}
     new_state = st.record_moves(state if state is not None else saved, moves, boots, now,
                                 ram_moved)
+    new_state = st.record_policy_changes(new_state, policy_changes, now)
     saved_ok = st.save(STATE, st.prune(new_state, (vm.name for vm in vms)))
     return 0 if all(applied.values()) and saved_ok else 1
 

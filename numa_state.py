@@ -16,6 +16,7 @@ from typing import Callable, Dict, Iterable, Iterator, Mapping, Optional, Sequen
 
 ALPHA = 0.5          # poids de la nouvelle mesure dans la moyenne lissée
 COOLDOWN_S = 600     # une VM déplacée ne rebouge pas avant 10 minutes
+POLICY_COOLDOWN_S = 900  # basculement bind <-> preferred bloqué 15 minutes par invité
 
 State = Dict[str, Dict[str, object]]
 
@@ -104,6 +105,22 @@ def in_cooldown(state: Mapping[str, Mapping[str, float]], key: str, now: float,
     return moved is not None and now - moved < cooldown
 
 
+def in_policy_cooldown(state: Mapping[str, Mapping[str, object]], key: str, now: float,
+                       cooldown: float = POLICY_COOLDOWN_S) -> bool:
+    """Vrai si la politique mémoire (bind <-> preferred) de l'invité a changé récemment."""
+    changed = state.get(key, {}).get("policy_moved")
+    return changed is not None and now - float(changed) < cooldown
+
+
+def record_policy_changes(state: Mapping[str, Mapping[str, object]],
+                          keys: Iterable[str], now: float) -> State:
+    """Note la date du dernier basculement bind <-> preferred pour chaque invité concerné."""
+    out = {k: dict(v) for k, v in state.items()}
+    for key in keys:
+        out[key] = dict(out.get(key, {}), policy_moved=now)
+    return out
+
+
 def mark_moved(state: Mapping[str, Mapping[str, float]], keys: Iterable[str], now: float) -> State:
     out = {k: dict(v) for k, v in state.items()}
     for key in keys:
@@ -139,6 +156,7 @@ def record_moves(state: Mapping[str, Mapping[str, object]],
     out = {k: dict(v) for k, v in state.items()}
     for key, (before, after) in moves.items():
         entry = dict(out.get(key, {}), moved=now)
+        entry.pop("policy_moved", None)   # nouveau nœud : repart sans délai de politique
         boot = boots.get(key, "")
         origin = home(state, key, boot)
         if not boot or key in moved_ram or (origin and tuple(sorted(after)) == origin):

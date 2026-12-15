@@ -12,6 +12,7 @@ import sys
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numa_core as core
+import numa_state as st
 
 Runner = Callable[[List[str]], Optional[str]]
 
@@ -210,18 +211,34 @@ def host_irq_nodes(cpus: Iterable[int], sysfs: str = "/sys", proc: str = "/proc"
     return {nid: tuple(addrs) for nid, addrs in sorted(out.items())}
 
 
-def host_irq_cores_setting(environ: Optional[Mapping[str, str]] = None) -> int:
-    """Cœurs réservés aux IRQ réseau / stockage par socket qui porte ces cartes.
-    Variable PNP_HOST_IRQ_CORES (fichier /etc/default/<outil>) ; 0 = désactivé."""
-    raw = (os.environ if environ is None else environ).get("PNP_HOST_IRQ_CORES", "").strip()
+def _env_nonneg_int(name: str, default: int,
+                    environ: Optional[Mapping[str, str]] = None) -> int:
+    """Lit un entier >= 0 dans l'environnement ; avertit et garde `default` si invalide."""
+    raw = (os.environ if environ is None else environ).get(name, "").strip()
     if not raw:
-        return core.HOST_IRQ_CORES
+        return default
     try:
         return max(0, int(raw))
     except ValueError:
-        print("numa-place: PNP_HOST_IRQ_CORES={!r} invalide, valeur par défaut {}".format(
-            raw, core.HOST_IRQ_CORES), file=sys.stderr)
-        return core.HOST_IRQ_CORES
+        print("numa-place: {}={!r} invalide, valeur par défaut {}".format(
+            name, raw, default), file=sys.stderr)
+        return default
+
+
+def host_irq_cores_setting(environ: Optional[Mapping[str, str]] = None) -> int:
+    """Cœurs réservés aux IRQ réseau / stockage par socket qui porte ces cartes.
+    Variable PNP_HOST_IRQ_CORES (fichier /etc/default/<outil>) ; 0 = désactivé."""
+    return _env_nonneg_int("PNP_HOST_IRQ_CORES", core.HOST_IRQ_CORES, environ)
+
+
+def mem_hysteresis_setting(environ: Optional[Mapping[str, str]] = None) -> int:
+    """Marge mémoire (Mio) avant de basculer bind <-> preferred (défaut 512 Mio)."""
+    return _env_nonneg_int("PNP_MEM_HYSTERESIS_MB", core.MEM_HYSTERESIS_MB, environ)
+
+
+def policy_cooldown_setting(environ: Optional[Mapping[str, str]] = None) -> int:
+    """Délai minimal (s) par invité entre deux changements bind <-> preferred (défaut 900 s)."""
+    return _env_nonneg_int("PNP_POLICY_COOLDOWN_S", st.POLICY_COOLDOWN_S, environ)
 
 
 def irq_nodes(nodes: Sequence[core.Node], shared_ioh: bool, host_irq_cores: int,

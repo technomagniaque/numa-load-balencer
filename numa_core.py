@@ -32,7 +32,9 @@ le comportement est celui d'un placement par nœud entier.
 import math
 from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
+VERSION = "0.5.1"
 MEM_FIT = 0.98  # part max de la RAM d'un nœud qu'on accepte de lier (policy bind)
+MEM_HYSTERESIS_MB = 512   # marge mémoire (Mio) pour éviter l'oscillation bind <-> preferred
 HOT_FRACTION = 0.5   # VM « chaude » : consomme au moins la moitié de ses vCPU…
 HOT_MIN = 2.0        # … et au moins 2 pCPU
 OVERLOAD = 0.80      # nœud saturé au-delà de 80 % de ses pCPU (4,8 / 6 sur R710 → dès 5 cœurs)
@@ -79,6 +81,8 @@ class Request(NamedTuple):
     lane: int = -1               # voie SMT actuelle (-1 : nœuds entiers ou inconnue)
     passthrough: bool = False    # a un périphérique PCI (GPU, VF…), même si son nœud est inconnu
     pci_shared: bool = False     # IOH PCIe unique partagé entre sockets (ex. Intel 5520 du R710)
+    current_policy: str = ""     # politique mémoire actuelle ("bind" | "preferred" | "")
+    policy_cooldown: bool = False  # politique changée récemment : ne pas l'inverser tout de suite
 
 
 class Placement(NamedTuple):
@@ -533,9 +537,77 @@ def _choices(req: Request, nodes: Sequence[Node], ctx: _Ctx) -> int:
     return sum(1 for w in windows(nodes, k) if _mem_fits(req, w, ctx))
 
 
+def _policy_for_guest(req: Request, win: Tuple[Node, ...], mem_used: Dict[int, float],
+                      hyst: float, same_node: bool) -> str:
+    """Calcule la politique mémoire (bind | preferred) avec hystérésis et délai."""
+    if req.elastic:
+        return "preferred"
+    cur_pol = req.current_policy if (same_node and req.current_policy in ("bind", "preferred")) else ""
+    share = req.mem_mb / len(win)
+    if not cur_pol:
+        fits = all(mem_used[n.id] + share <= n.mem_mb * MEM_FIT for n in win)
+        return "bind" if fits else "preferred"
+    if req.policy_cooldown:
+        return cur_pol
+    if cur_pol == "bind":
+        fits = all(
+            mem_used[n.id] + share <= min(n.mem_mb * MEM_FIT + hyst, float(n.mem_mb))
+            for n in win
+        )
+        return "bind" if fits else "preferred"
+    fits = all(
+        mem_used[n.id] + share <= max(0.0, n.mem_mb * MEM_FIT - hyst)
+        for n in win
+    )
+    return "bind" if fits else "preferred"
+
+
+def _resolve_policies(nodes: Sequence[Node], reqs: Sequence[Request],
+                      out: Dict[str, Placement], reserved_mb: Optional[Dict[int, int]],
+                      mem_hysteresis_mb: float) -> Dict[str, Placement]:
+    """Stabilise bind <-> preferred : priorité aux invités déjà en bind + hystérésis."""
+    hyst = max(0.0, float(mem_hysteresis_mb))
+    mem_used = {n.id: float((reserved_mb or {}).get(n.id, 0)) for n in nodes}
+    for r in reqs:
+        if r.manual and r.current:
+            ids = [i for i in r.current if i in mem_used]
+            for i in ids:
+                mem_used[i] += r.mem_mb / len(ids)
+
+    is_pci = lambda r: bool(r.pci_nodes) or (r.passthrough and r.pci_shared)  # noqa: E731
+
+    def tier_key(r: Request) -> tuple:
+        p = out[r.key]
+        same_node = p.node_ids == tuple(sorted(r.current))
+        cur_pol = r.current_policy if (same_node and r.current_policy in ("bind", "preferred")) else ""
+        if is_pci(r) and cur_pol != "preferred":
+            tier = 0
+        elif same_node and (cur_pol == "bind" or r.elastic):
+            tier = 1
+        elif cur_pol == "":
+            tier = 2
+        else:
+            tier = 3
+        return (tier, -cpu_weight(r), -r.vcpus, -r.mem_mb, r.key)
+
+    placed = [r for r in reqs if out[r.key].nodes]
+    resolved = dict(out)
+    for r in sorted(placed, key=tier_key):
+        p = out[r.key]
+        same_node = p.node_ids == tuple(sorted(r.current))
+        policy = _policy_for_guest(r, p.nodes, mem_used, hyst, same_node)
+        share = r.mem_mb / len(p.nodes)
+        for n in p.nodes:
+            mem_used[n.id] += share
+        if policy != p.policy:
+            resolved[r.key] = p._replace(policy=policy)
+    return resolved
+
+
 def plan(nodes: Sequence[Node], reqs: Sequence[Request], cores_only: bool = False,
          rebalance: bool = False, reserved_mb: Optional[Dict[int, int]] = None,
-         spread: bool = False) -> Dict[str, Placement]:
+         spread: bool = False,
+         mem_hysteresis_mb: float = MEM_HYSTERESIS_MB) -> Dict[str, Placement]:
     """reserved_mb : mémoire déjà prise par nœud hors invités (ex. dom0 Xen), en Mo.
     spread : une voie SMT par VM (jamais deux threads d'un même cœur dans une VM)."""
     pci_dies = {n for r in reqs for n in r.pci_nodes}
@@ -561,7 +633,9 @@ def plan(nodes: Sequence[Node], reqs: Sequence[Request], cores_only: bool = Fals
             if is_pci(r) and not r.pci_nodes:
                 ctx.pci_dies.update(p.node_ids)
         out[r.key] = p
-    return out
+    if rebalance:
+        return out
+    return _resolve_policies(nodes, reqs, out, reserved_mb, mem_hysteresis_mb)
 
 
 def _node_core_groups(node: Node) -> Tuple[Tuple[int, ...], ...]:
