@@ -32,7 +32,7 @@ le comportement est celui d'un placement par nœud entier.
 import math
 from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 MEM_FIT = 0.98  # part max de la RAM d'un nœud qu'on accepte de lier (policy bind)
 MEM_HYSTERESIS_MB = 512   # marge mémoire (Mio) pour éviter l'oscillation bind <-> preferred
 HOT_FRACTION = 0.5   # VM « chaude » : consomme au moins la moitié de ses vCPU…
@@ -83,6 +83,8 @@ class Request(NamedTuple):
     pci_shared: bool = False     # IOH PCIe unique partagé entre sockets (ex. Intel 5520 du R710)
     current_policy: str = ""     # politique mémoire actuelle ("bind" | "preferred" | "")
     policy_cooldown: bool = False  # politique changée récemment : ne pas l'inverser tout de suite
+    resident: Tuple[Tuple[int, int], ...] = ()  # RAM réellement résidente : ((nœud, Mo), …)
+    locked: bool = False         # RAM verrouillée là où elle est (VFIO) : ne bouge jamais à chaud
 
 
 class Placement(NamedTuple):
@@ -548,6 +550,9 @@ def _policy_for_guest(req: Request, win: Tuple[Node, ...], mem_used: Dict[int, f
         fits = all(mem_used[n.id] + share <= n.mem_mb * MEM_FIT for n in win)
         return "bind" if fits else "preferred"
     if req.policy_cooldown:
+        # le délai évite l'oscillation, mais jamais au prix d'un nœud promis au-delà de sa RAM
+        if cur_pol == "bind" and not all(mem_used[n.id] + share <= n.mem_mb for n in win):
+            return "preferred"
         return cur_pol
     if cur_pol == "bind":
         fits = all(
@@ -562,17 +567,70 @@ def _policy_for_guest(req: Request, win: Tuple[Node, ...], mem_used: Dict[int, f
     return "bind" if fits else "preferred"
 
 
+def _charge(r: Request, node_ids: Sequence[int]) -> Dict[int, float]:
+    """RAM qu'un invité occupe ou occupera par nœud : sa part nominale sur ses nœuds, ou
+    davantage si elle y réside déjà ; la RAM résidente ailleurs (débordement, RAM restée
+    sur le nœud d'origine) continue d'occuper ce nœud-là."""
+    res = dict(r.resident)
+    share = r.mem_mb / len(node_ids) if node_ids else 0.0
+    out = {i: max(share, float(res.get(i, 0))) for i in node_ids}
+    for i, mb in res.items():
+        out.setdefault(i, float(mb))
+    return out
+
+
+def vcpu_cpu_map(p: Placement, vcpus: int) -> Dict[int, Tuple[int, ...]]:
+    """Un socket virtuel = un socket physique (règle d'Étienne, 2026-12-20).
+
+    Pour un invité sur plusieurs nœuds, rend {vCPU: CPU permis} : les vCPU du nœud NUMA
+    virtuel i (même découpage contigu que les numaN de Proxmox et que <numatune> de
+    libvirt) ne tournent que sur les CPU du placement qui appartiennent au(x) nœud(s)
+    hôte(s) i. Un seul nœud : {} (tous les threads ont déjà les mêmes CPU)."""
+    if len(p.nodes) < 2 or vcpus < 1:
+        return {}
+    count = min(len(p.nodes), vcpus)
+    node_groups = _chunks(list(p.nodes), count)
+    vcpu_groups = _chunks(list(range(vcpus)), count)
+    allowed = set(p.cpus)
+    out = {}  # type: Dict[int, Tuple[int, ...]]
+    for ng, vg in zip(node_groups, vcpu_groups):
+        cpus = tuple(sorted(c for n in ng for c in n.cpus if c in allowed)) or tuple(sorted(allowed))
+        for v in vg:
+            out[v] = cpus
+    return out
+
+
+def _chunks(items: list, parts: int) -> List[list]:
+    """Découpe en parts contiguës, les premières plus grandes d'un élément au besoin."""
+    base, extra = divmod(len(items), parts)
+    out, start = [], 0
+    for i in range(parts):
+        size = base + (1 if i < extra else 0)
+        out.append(items[start:start + size])
+        start += size
+    return out
+
+
 def _resolve_policies(nodes: Sequence[Node], reqs: Sequence[Request],
                       out: Dict[str, Placement], reserved_mb: Optional[Dict[int, int]],
                       mem_hysteresis_mb: float) -> Dict[str, Placement]:
     """Stabilise bind <-> preferred : priorité aux invités déjà en bind + hystérésis."""
     hyst = max(0.0, float(mem_hysteresis_mb))
     mem_used = {n.id: float((reserved_mb or {}).get(n.id, 0)) for n in nodes}
+    # 1. la RAM déjà résidente de TOUS les invités occupe physiquement les nœuds (0.6.0) :
+    #    un invité « preferred » qui a débordé, ou la RAM verrouillée d'une VM VFIO, ne
+    #    se libère pas parce qu'un autre invité demande « bind »
+    for r in reqs:
+        for nid, mb in r.resident:
+            if nid in mem_used:
+                mem_used[nid] += mb
+    # 2. les invités manuels gardent leurs nœuds : on complète jusqu'à leur part nominale
     for r in reqs:
         if r.manual and r.current:
             ids = [i for i in r.current if i in mem_used]
-            for i in ids:
-                mem_used[i] += r.mem_mb / len(ids)
+            for i, mb in _charge(r, ids).items():
+                if i in mem_used:
+                    mem_used[i] += mb - dict(r.resident).get(i, 0)
 
     is_pci = lambda r: bool(r.pci_nodes) or (r.passthrough and r.pci_shared)  # noqa: E731
 
@@ -580,8 +638,8 @@ def _resolve_policies(nodes: Sequence[Node], reqs: Sequence[Request],
         p = out[r.key]
         same_node = p.node_ids == tuple(sorted(r.current))
         cur_pol = r.current_policy if (same_node and r.current_policy in ("bind", "preferred")) else ""
-        if is_pci(r) and cur_pol != "preferred":
-            tier = 0
+        if r.locked or (is_pci(r) and cur_pol != "preferred"):
+            tier = 0     # RAM VFIO : elle est là où elle est, elle passe avant tout « bind »
         elif same_node and (cur_pol == "bind" or r.elastic):
             tier = 1
         elif cur_pol == "":
@@ -595,10 +653,12 @@ def _resolve_policies(nodes: Sequence[Node], reqs: Sequence[Request],
     for r in sorted(placed, key=tier_key):
         p = out[r.key]
         same_node = p.node_ids == tuple(sorted(r.current))
-        policy = _policy_for_guest(r, p.nodes, mem_used, hyst, same_node)
-        share = r.mem_mb / len(p.nodes)
-        for n in p.nodes:
-            mem_used[n.id] += share
+        own = dict(r.resident)
+        others = {i: mb - own.get(i, 0) for i, mb in mem_used.items()}   # sans sa propre RAM
+        policy = _policy_for_guest(r, p.nodes, others, hyst, same_node)
+        for i, mb in _charge(r, p.node_ids).items():
+            if i in mem_used:
+                mem_used[i] += mb - own.get(i, 0)
         if policy != p.policy:
             resolved[r.key] = p._replace(policy=policy)
     return resolved

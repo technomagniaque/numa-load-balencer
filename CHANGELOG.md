@@ -1,5 +1,25 @@
 # Changelog — numa-load-balencer (`numa-place`)
 
+## 0.6.0 (2026-12-20)
+
+Cas réel du Dell R710 (`pve1`) le 2026-12-20 : la VM 102 (8 vCPU, 2 sockets) avait 8 Go liés
+(`bind`) sur le nœud 0, où la VM 101 (VFIO) occupait déjà 30 Go verrouillés : 106 Mo libres.
+
+- **La mémoire d'un nœud n'est plus jamais promise deux fois** (`numa_core.py`, `pve-numa-place`) :
+  - la RAM réellement résidente de chaque invité en marche (`/proc/PID/numa_maps`, cgroup des CT)
+    compte avant toute décision, y compris la RAM d'un invité `preferred` qui a débordé ;
+  - la RAM d'une VM VFIO (verrouillée, nouveau champ `Request.locked`) passe en premier, même
+    si la VM est déjà en `preferred` (avant : elle passait après les invités en `bind`) ;
+  - le délai anti-oscillation ne garde plus `bind` sur un nœud promis au-delà de sa RAM physique.
+- **Un socket virtuel = un socket physique** (règle d'Étienne, 2026-12-20) : pour une VM KVM sur
+  plusieurs nœuds, chaque thread de vCPU (`CPU n/KVM`) est épinglé sur les CPU de son nœud
+  (`core.vcpu_cpu_map`, même découpage que les `numaN` de Proxmox) ; les autres threads QEMU gardent
+  l'union. Le plan affiche la carte (`vCPU 0-3 -> cpus 0,2,8,10 ; 4-7 -> cpus 5,7,9,11`).
+- Tests : `tests/test_memoire_sockets.py` (cas réel de `pve1`, invariant mémoire par nœud, VFIO,
+  débordement, délai, carte des vCPU, épinglage par thread). Deux tests de `test_hysteresis.py`
+  gardent le délai sous la RAM physique du nœud.
+- Pas encore fait : épinglage par vCPU pour `kvm-numa-place` (`virsh vcpupin`) et Xen.
+
 ## 0.5.1 (2026-12-15)
 
 - **Anti-oscillation `bind` ↔ `preferred`** (`numa_core.py`, `numa_state.py`, `numa_linux.py`,

@@ -87,6 +87,19 @@ def _read(path: str) -> str | None:
 
 # ---------------------------------------------------------------- topologie
 
+def guest_resident(guests: list[Guest]) -> dict[str, dict[int, int]]:
+    """RAM réellement résidente de chaque invité en marche, par nœud (Mo)."""
+    out: dict[str, dict[int, int]] = {}
+    for g in guests:
+        if g.kind == "qemu":
+            pid = _qemu_pid(g.vmid)
+            if pid:
+                out[str(g.vmid)] = _numa_maps_mb(pid)
+        elif os.path.isdir(f"{SYSFS}/fs/cgroup/lxc/{g.vmid}"):
+            out[str(g.vmid)] = _lxc_numa_mb(g.vmid)
+    return out
+
+
 def host_memory_mb(nodes: list[Node], guests: list[Guest]) -> dict[int, int]:
     """RAM prise par l'hôte hors invités (services Proxmox, ARC ZFS), par nœud :
     l'équivalent Proxmox du dom0 Xen (calcul dans numa_linux)."""
@@ -347,7 +360,8 @@ def current_policy(g: Guest) -> str:
 
 def to_request(g: Guest, nodes: list[Node], state: st.State | None = None,
                now: float = 0.0, pci_shared: bool = False,
-               policy_cooldown_s: float | None = None) -> Request:
+               policy_cooldown_s: float | None = None,
+               resident: dict[str, dict[int, int]] | None = None) -> Request:
     pci_nodes = tuple(n for n in (pci_node(a) for a in g.pci) if n is not None)
     key = str(g.vmid)
     usage = st.usage(state, key) if state is not None else None
@@ -360,7 +374,8 @@ def to_request(g: Guest, nodes: list[Node], state: st.State | None = None,
     return Request(key, g.vcpus, g.guaranteed_mb, pci_nodes, current_nodes(g, nodes),
                    is_auto(g), is_manual(g), g.elastic, usage, cooling, home,
                    core.lane_of(current_cpus(g), nodes), has_passthrough(g), pci_shared,
-                   current_policy(g), p_cooling)
+                   current_policy(g), p_cooling,
+                   tuple(sorted((resident or {}).get(key, {}).items())), g.vfio)
 
 
 def has_passthrough(g: Guest) -> bool:
@@ -522,9 +537,15 @@ def apply_live(p: Placement, g: Guest, run=None, moved: bool = True,
             return True
         gone = lambda: not os.path.isdir(f"{PROC}/{pid}")  # noqa: E731
         ok = True
-        repin = not linux.threads_pinned(pid, p.cpus, PROC)
+        # un socket virtuel = un socket physique : chaque vCPU sur les CPU de son nœud
+        per_vcpu = core.vcpu_cpu_map(p, g.vcpus)
+        repin = not linux.threads_pinned(pid, p.cpus, PROC, per_vcpu)
         if repin:
             ok = run(["taskset", "-a", "-cp", cpus, pid]) or gone()
+            for vcpu, tid in sorted(linux.vcpu_threads(pid, PROC).items()):
+                if vcpu in per_vcpu:
+                    pinned = run(["taskset", "-cp", format_cpulist(per_vcpu[vcpu]), tid])
+                    ok = (pinned or gone()) and ok
         if not (moved or repin):
             return bool(ok)
         if g.vfio:  # VFIO verrouille la RAM de l'invité : pas de migration à chaud
@@ -700,11 +721,12 @@ def build_plan(nodes: list[Node], guests: list[Guest], cores_only: bool = False,
                spread: bool = False, shared_ioh: bool | None = None,
                irq_nodes: object = _AUTO,
                mem_hysteresis_mb: float | None = None,
-               policy_cooldown_s: float | None = None) -> list[tuple[Guest, Placement]]:
+               policy_cooldown_s: float | None = None,
+               resident: dict[str, dict[int, int]] | None = None) -> list[tuple[Guest, Placement]]:
     shared_ioh, irq_nodes = _resolve(nodes, shared_ioh, irq_nodes)
     if mem_hysteresis_mb is None:
         mem_hysteresis_mb = linux.mem_hysteresis_setting()
-    reqs = [to_request(g, nodes, state, now, shared_ioh, policy_cooldown_s) for g in guests]
+    reqs = [to_request(g, nodes, state, now, shared_ioh, policy_cooldown_s, resident) for g in guests]
     placements = core.plan(nodes, reqs, cores_only, rebalance, reserved_mb, spread,
                            mem_hysteresis_mb=mem_hysteresis_mb)
     if _isolates(shared_ioh, irq_nodes):
@@ -797,6 +819,13 @@ def show_plan(pairs: list[tuple[Guest, Placement]], state: st.State | None = Non
         cpu = f"{used:>5.1f}" if used is not None else "    -"
         pinned = f" [cpus {format_cpulist(p.pinned_cpus)}]" if p.pinned_cpus else ""
         print(f"{g.kind:<4} {g.vmid:>6}  {g.vcpus:>3} vCPU {cpu} pCPU {mem:>11} Mo  {where}  {p.reason}{pinned}")
+        if g.kind == "qemu":
+            groups: dict[tuple[int, ...], list[int]] = {}
+            for v, c in sorted(core.vcpu_cpu_map(p, g.vcpus).items()):
+                groups.setdefault(c, []).append(v)
+            if groups:
+                print("             vCPU " + " ; ".join(
+                    f"{format_cpulist(vs)} -> cpus {format_cpulist(c)}" for c, vs in groups.items()))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -842,7 +871,8 @@ def _main(args: argparse.Namespace) -> int:
     pairs = build_plan(nodes, guests, args.cores_only, args.rebalance, state, now, host,
                        spread=not args.smt_share, shared_ioh=shared_ioh, irq_nodes=irq_nodes,
                        mem_hysteresis_mb=args.mem_hysteresis,
-                       policy_cooldown_s=args.policy_cooldown)
+                       policy_cooldown_s=args.policy_cooldown,
+                       resident=guest_resident(guests))
     selected = [(g, p) for g, p in pairs if not args.vmids or g.vmid in args.vmids]
     if args.cmd == "plan":
         show_plan(selected, state)

@@ -323,9 +323,24 @@ def irqbalance_running(proc: str = "/proc") -> bool:
     return False
 
 
-def threads_pinned(pid: str, cpus: Sequence[int], proc: str = "/proc") -> bool:
-    """Vrai si TOUS les threads du processus ont déjà exactement ces CPU permis.
+def vcpu_threads(pid: str, proc: str = "/proc") -> Dict[int, str]:
+    """Threads des vCPU d'un processus QEMU : {numéro du vCPU: identifiant du thread}.
 
+    QEMU nomme ses threads de vCPU « CPU n/KVM » (/proc/PID/task/TID/comm)."""
+    out = {}  # type: Dict[int, str]
+    for comm in glob.glob("{}/{}/task/*/comm".format(proc, pid)):
+        m = re.fullmatch(r"CPU (\d+)/KVM", (read(comm) or "").strip())
+        if m:
+            out[int(m.group(1))] = comm.rsplit("/", 2)[-2]
+    return out
+
+
+def threads_pinned(pid: str, cpus: Sequence[int], proc: str = "/proc",
+                   per_vcpu: Optional[Mapping[int, Sequence[int]]] = None) -> bool:
+    """Vrai si TOUS les threads du processus ont déjà exactement les CPU voulus.
+
+    per_vcpu (0.6.0) : CPU propres à chaque thread de vCPU (« un socket virtuel = un
+    socket physique ») ; les autres threads (émulateur, E/S) gardent cpus.
     Lu dans /proc/PID/task/*/status (Cpus_allowed_list) : évite de relancer à chaque
     passage les commandes d'épinglage (taskset, virsh vcpupin…) sur une VM déjà en
     place. Un thread disparu entre-temps (status illisible) compte comme non épinglé."""
@@ -333,9 +348,12 @@ def threads_pinned(pid: str, cpus: Sequence[int], proc: str = "/proc") -> bool:
     if not tasks:
         return False
     wanted = tuple(sorted(set(cpus)))
+    by_tid = {tid: tuple(sorted(set(per_vcpu[v])))
+              for v, tid in vcpu_threads(pid, proc).items() if per_vcpu and v in per_vcpu}
     for status in tasks:
         m = re.search(r"Cpus_allowed_list:\s*(\S+)", read(status) or "")
-        if not m or core.parse_cpulist(m.group(1)) != wanted:
+        expected = by_tid.get(status.rsplit("/", 2)[-2], wanted)
+        if not m or core.parse_cpulist(m.group(1)) != expected:
             return False
     return True
 

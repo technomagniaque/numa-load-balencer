@@ -52,6 +52,13 @@ Place les vCPU **et** la mémoire de chaque VM/CT sur le(s) même(s) nœud(s) NU
     `PNP_POLICY_COOLDOWN_S=900` (délai minimal en secondes, `0` désactive le délai).
   - Surcharges ponctuelles en ligne de commande : `--mem-hysteresis MIO`, `--policy-cooldown S`,
     et `--version`.
+- **un socket virtuel = un socket physique** (0.6.0, Proxmox) : une VM sur plusieurs nœuds voit
+  autant de sockets NUMA, et chaque vCPU est épinglé sur les CPU du nœud hôte de son socket virtuel
+  (threads `CPU n/KVM`), là où se trouve sa mémoire ; `affinity` (Proxmox) reste l'union pour les
+  autres threads QEMU.
+- **mémoire jamais promise deux fois** (0.6.0) : avant d'accorder `bind`, la RAM réellement
+  résidente des invités et la RAM verrouillée des VM VFIO sont comptées ; un invité qui ne tient
+  pas passe en `preferred`.
 - **retour près de la RAM** : sous Xen, l'évacuation ne déplace que les vCPU ; la RAM reste sur le
   nœud d'origine (retenu dans le fichier d'état). Quand ce nœud redescend sous 60 % (seuil plus bas
   que les 80 % d'évacuation), la VM y revient. Si elle a redémarré entre-temps (domid ou PID

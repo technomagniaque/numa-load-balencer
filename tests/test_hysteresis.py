@@ -48,7 +48,7 @@ def _req(key, vcpus, mem_mb, current=(1,), policy="bind", usage=0.04,
 
 class HysteresisCoreTest(unittest.TestCase):
     def test_constantes_et_version(self):
-        self.assertEqual(core.VERSION, "0.5.1")
+        self.assertEqual(core.VERSION, "0.6.0")
         self.assertEqual(core.MEM_HYSTERESIS_MB, 512)
         self.assertEqual(st.POLICY_COOLDOWN_S, 900)
 
@@ -358,12 +358,14 @@ class PveHysteresisEndToEndTest(unittest.TestCase):
             saved = st.load(str(state_path))
             self.assertEqual(saved["103"]["policy_moved"], 1000.0)
 
-            # Hausse réelle de la RAM hôte sur N1 (~3500 Mo : 12288+16384+3500 > 32133) :
+            # Hausse réelle de la RAM hôte sur N1 (~3400 Mo : 12288+16384+3400 = 32072 avant 106,
+            # au-dessus de MEM_FIT + 512 = 32002 mais sous les 32133 Mo du nœud) :
             # à t=1500 (> HOST_MAX_AGE 300 s), le cache __host__ se rafraîchit,
-            # mais le délai par invité (15 min) bloque encore 103.
+            # mais le délai par invité (15 min) bloque encore 103. (Au-delà de 32133 Mo,
+            # le délai ne retient plus « bind » depuis 0.6.0 : test_memoire_sockets.)
             write(root / "sys/devices/system/node/node1/meminfo",
                   "Node 1 MemTotal:       32904284 kB\n"
-                  "Node 1 MemFree:        28829884 kB\n"
+                  "Node 1 MemFree:        28910592 kB\n"
                   "Node 1 FilePages:      512000 kB\n")
             qm_calls.clear()
             self.assertEqual(run_apply(1500.0), 0)
@@ -407,11 +409,12 @@ class PveHysteresisEndToEndTest(unittest.TestCase):
             self.assertEqual(run_cli(1030.0, ["--mem-hysteresis", "200"]), 0)
             self.assertTrue(any("103" in c and "policy=bind" in " ".join(c) for c in qm_calls))
 
-            # Hausse hôte (~3500 Mo) : cache __host__ rafraîchi à t=1350 (> 300 s) ;
-            # avec --policy-cooldown 400 : bloqué à t=1350 (320 s < 400), autorisé à t=1450 (420 s >= 400).
+            # Hausse hôte (~3400 Mo, nœud encore sous sa RAM physique pour 103) : cache __host__
+            # rafraîchi à t=1350 (> 300 s) ; avec --policy-cooldown 400 : bloqué à t=1350
+            # (320 s < 400), autorisé à t=1450 (420 s >= 400).
             write(root / "sys/devices/system/node/node1/meminfo",
                   "Node 1 MemTotal:       32904284 kB\n"
-                  "Node 1 MemFree:        28829884 kB\n"
+                  "Node 1 MemFree:        28910592 kB\n"
                   "Node 1 FilePages:      512000 kB\n")
             qm_calls.clear()
             self.assertEqual(run_cli(1350.0, ["--policy-cooldown", "400"]), 0)
