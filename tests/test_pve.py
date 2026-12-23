@@ -9,9 +9,22 @@ import re
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 NUMA_DIR = Path(__file__).resolve().parent.parent
+
+# Ces essais vérifient le calcul « bind si ça tient » (PNP_MEM_POLICY=auto) ; le défaut
+# « preferred » (0.7.0) est vérifié par test_mem_policy.py.
+_AUTO_POLICY = unittest.mock.patch.dict("os.environ", {"PNP_MEM_POLICY": "auto"})
+
+
+def setUpModule():
+    _AUTO_POLICY.start()
+
+
+def tearDownModule():
+    _AUTO_POLICY.stop()
 
 
 def load_script(name: str, path: Path, env: dict):

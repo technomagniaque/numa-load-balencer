@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
@@ -27,6 +28,18 @@ import numa_linux as linux  # noqa: E402
 import numa_state as st  # noqa: E402
 from test_pve import fake_qm, write  # noqa: E402
 from test_r710 import FakeR710Host, load_pve, r710_nodes  # noqa: E402
+
+# Ces essais vérifient le calcul « bind si ça tient » (PNP_MEM_POLICY=auto) ; le défaut
+# « preferred » (0.7.0) est vérifié par test_mem_policy.py.
+_AUTO_POLICY = unittest.mock.patch.dict("os.environ", {"PNP_MEM_POLICY": "auto"})
+
+
+def setUpModule():
+    _AUTO_POLICY.start()
+
+
+def tearDownModule():
+    _AUTO_POLICY.stop()
 
 
 def pve1_nodes():
@@ -48,7 +61,7 @@ def _req(key, vcpus, mem_mb, current=(1,), policy="bind", usage=0.04,
 
 class HysteresisCoreTest(unittest.TestCase):
     def test_constantes_et_version(self):
-        self.assertEqual(core.VERSION, "0.6.0")
+        self.assertEqual(core.VERSION, "0.7.0")
         self.assertEqual(core.MEM_HYSTERESIS_MB, 512)
         self.assertEqual(st.POLICY_COOLDOWN_S, 900)
 

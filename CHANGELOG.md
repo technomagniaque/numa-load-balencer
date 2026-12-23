@@ -1,5 +1,20 @@
 # Changelog — numa-load-balencer (`numa-place`)
 
+## 0.7.0 (2026-12-23)
+
+Cas réel du Dell R710 (`pve1`) le 2026-12-23 : la VM 103 était liée (`bind`) au nœud 1. Ce nœud
+plein, le noyau a tué le plus gros processus de l'hôte, le NAS (VM 101, 30 Go sur le nœud 0), avec
+26 Go de swap libres (`oom-kill:constraint=CONSTRAINT_MEMORY_POLICY,nodemask=1`).
+
+- **`PNP_MEM_POLICY` (`preferred` par défaut, ou `auto`)** : mêmes nœuds et mêmes CPU qu'avant, mais
+  la mémoire n'est plus jamais liée strictement. Un nœud plein déborde sur l'autre. `auto` rend
+  l'ancien calcul (`bind` si la RAM tient) ; réglage dans `/etc/default/pve-numa-place`.
+- Un conteneur LXC en marche qui avait un `cpuset.mems` strict est libéré à chaud (tous les
+  nœuds du parent ; le noyau refuse une liste vide tant que le conteneur tourne).
+  Une VM KVM garde sa politique jusqu'à son prochain démarrage (QEMU la fixe au lancement).
+- Outils concernés : `pve-numa-place` et `kvm-numa-place`. Xen : inchangé.
+- Tests : `tests/test_mem_policy.py`.
+
 ## 0.6.0 (2026-12-20)
 
 Cas réel du Dell R710 (`pve1`) le 2026-12-20 : la VM 102 (8 vCPU, 2 sockets) avait 8 Go liés

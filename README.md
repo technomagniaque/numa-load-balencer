@@ -40,7 +40,11 @@ Place les vCPU **et** la mémoire de chaque VM/CT sur le(s) même(s) nœud(s) NU
   Une VM « chaude » (≥ 50 % de ses vCPU et ≥ 2 pCPU) garde ses nœuds ; une petite VM dont les nœuds
   dépassent 80 % est **évacuée à chaud** vers les nœuds les moins chargés, si le gain dépasse 1 pCPU,
   puis ne rebouge pas pendant 10 min. `--sample 0` revient au calcul sur les vCPU nominaux.
-- **hystérésis `bind` ↔ `preferred`** : lorsque plusieurs invités partagent un nœud près de la
+- **jamais de liaison stricte par défaut** (0.7.0) : `PNP_MEM_POLICY=preferred`. Avec `bind`, un
+  nœud plein fait tuer le plus gros processus de l'hôte, même si l'autre nœud et le swap sont
+  libres. `PNP_MEM_POLICY=auto` (`/etc/default/pve-numa-place` ou `kvm-numa-place`) rend l'ancien
+  calcul, décrit dans les points suivants.
+- **hystérésis `bind` ↔ `preferred`** (mode `auto`) : lorsque plusieurs invités partagent un nœud près de la
   limite `MEM_FIT` (98 % de la RAM du nœud), les invités déjà en `bind` conservent leur priorité sur
   les invités en `preferred` indépendamment des micro-fluctuations CPU. Sur un même nœud, un
   changement `bind` → `preferred` n'a lieu que si la RAM engagée dépasse `min(MEM_FIT + 512 Mio,

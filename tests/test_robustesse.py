@@ -27,6 +27,18 @@ import numa_xen as xen  # noqa: E402
 
 NUMA_DIR = HERE.parent
 
+# Ces essais vérifient le calcul « bind si ça tient » (PNP_MEM_POLICY=auto) ; le défaut
+# « preferred » (0.7.0) est vérifié par test_mem_policy.py.
+_AUTO_POLICY = unittest.mock.patch.dict("os.environ", {"PNP_MEM_POLICY": "auto"})
+
+
+def setUpModule():
+    _AUTO_POLICY.start()
+
+
+def tearDownModule():
+    _AUTO_POLICY.stop()
+
 
 class VirshFailures(unittest.TestCase):
     """Un échec de virsh arrête le passage au lieu d'inventer une VM (1 vCPU, 0 Mo)."""

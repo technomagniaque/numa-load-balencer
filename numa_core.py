@@ -32,7 +32,7 @@ le comportement est celui d'un placement par nœud entier.
 import math
 from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 MEM_FIT = 0.98  # part max de la RAM d'un nœud qu'on accepte de lier (policy bind)
 MEM_HYSTERESIS_MB = 512   # marge mémoire (Mio) pour éviter l'oscillation bind <-> preferred
 HOT_FRACTION = 0.5   # VM « chaude » : consomme au moins la moitié de ses vCPU…
@@ -667,9 +667,11 @@ def _resolve_policies(nodes: Sequence[Node], reqs: Sequence[Request],
 def plan(nodes: Sequence[Node], reqs: Sequence[Request], cores_only: bool = False,
          rebalance: bool = False, reserved_mb: Optional[Dict[int, int]] = None,
          spread: bool = False,
-         mem_hysteresis_mb: float = MEM_HYSTERESIS_MB) -> Dict[str, Placement]:
+         mem_hysteresis_mb: float = MEM_HYSTERESIS_MB,
+         mem_policy: str = "auto") -> Dict[str, Placement]:
     """reserved_mb : mémoire déjà prise par nœud hors invités (ex. dom0 Xen), en Mo.
-    spread : une voie SMT par VM (jamais deux threads d'un même cœur dans une VM)."""
+    spread : une voie SMT par VM (jamais deux threads d'un même cœur dans une VM).
+    mem_policy : « preferred » = mêmes nœuds et mêmes CPU, mais jamais de liaison stricte."""
     pci_dies = {n for r in reqs for n in r.pci_nodes}
     for r in reqs:
         if not r.pci_nodes and r.passthrough and r.pci_shared:
@@ -693,6 +695,8 @@ def plan(nodes: Sequence[Node], reqs: Sequence[Request], cores_only: bool = Fals
             if is_pci(r) and not r.pci_nodes:
                 ctx.pci_dies.update(p.node_ids)
         out[r.key] = p
+    if mem_policy == "preferred":
+        return {k: p._replace(policy="preferred") if p.policy == "bind" else p for k, p in out.items()}
     if rebalance:
         return out
     return _resolve_policies(nodes, reqs, out, reserved_mb, mem_hysteresis_mb)
