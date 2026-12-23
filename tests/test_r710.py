@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest import mock
 
@@ -20,6 +21,18 @@ import numa_linux as linux  # noqa: E402
 
 Node, Request = core.Node, core.Request
 R710_MEM_MB = 32135  # 32906748 kB // 1024 mesures sur le R710 reel
+
+# Ces essais vérifient le calcul « bind si ça tient » (PNP_MEM_POLICY=auto) ; le défaut
+# « preferred » (0.7.0) est vérifié par test_mem_policy.py.
+_AUTO_POLICY = unittest.mock.patch.dict("os.environ", {"PNP_MEM_POLICY": "auto"})
+
+
+def setUpModule():
+    _AUTO_POLICY.start()
+
+
+def tearDownModule():
+    _AUTO_POLICY.stop()
 
 
 def write(path: Path, text: str) -> None:

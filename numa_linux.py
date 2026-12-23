@@ -241,6 +241,19 @@ def policy_cooldown_setting(environ: Optional[Mapping[str, str]] = None) -> int:
     return _env_nonneg_int("PNP_POLICY_COOLDOWN_S", st.POLICY_COOLDOWN_S, environ)
 
 
+def mem_policy_setting(environ: Optional[Mapping[str, str]] = None) -> str:
+    """PNP_MEM_POLICY : « preferred » (défaut) ou « auto ».
+
+    « bind » interdit à un invité de prendre sa mémoire sur un autre nœud. Dès que ce nœud est
+    plein, le noyau tue le plus gros processus de l'hôte, même avec du swap et l'autre nœud libres
+    (pve1, 2026-12-23 : le NAS). « preferred » déborde. « auto » rend l'ancien calcul (bind si ça tient)."""
+    raw = (os.environ if environ is None else environ).get("PNP_MEM_POLICY", "").strip().lower()
+    if raw in ("", "preferred", "auto"):
+        return raw or "preferred"
+    print("numa-place: PNP_MEM_POLICY={!r} invalide, valeur par défaut preferred".format(raw), file=sys.stderr)
+    return "preferred"
+
+
 def irq_nodes(nodes: Sequence[core.Node], shared_ioh: bool, host_irq_cores: int,
               sysfs: str = "/sys", proc: str = "/proc") -> Optional[Tuple[int, ...]]:
     """Sockets à verrouiller pour les IRQ de l'hôte. None sur IOH partagé (toutes les

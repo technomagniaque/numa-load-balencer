@@ -184,7 +184,8 @@ def build_plan(nodes: List[core.Node], vms: List[Vm], cores_only: bool = False,
         mem_hysteresis_mb = linux.mem_hysteresis_setting()
     reqs = [to_request(vm, nodes, state, now, shared_ioh, policy_cooldown_s) for vm in vms]
     placements = core.plan(nodes, reqs, cores_only, rebalance, reserved_mb, spread,
-                           mem_hysteresis_mb=mem_hysteresis_mb)
+                           mem_hysteresis_mb=mem_hysteresis_mb,
+                           mem_policy=linux.mem_policy_setting())
     if _isolates(shared_ioh, irq_nodes):
         placements, _ = _isolate_on_shared_ioh(nodes, vms, placements, irq_nodes)
     return [(vm, placements[vm.name]) for vm in sorted(vms, key=lambda v: v.name)]

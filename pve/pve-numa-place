@@ -566,6 +566,8 @@ def apply_live(p: Placement, g: Guest, run=None, moved: bool = True,
         if written and ram_moved is not None:
             ram_moved.add(str(g.vmid))
         ok = written is not None and ok
+    else:
+        ok = _release_mems(f"{cg}/cpuset.mems") is not None and ok
     return ok or not os.path.isdir(cg)
 
 
@@ -577,6 +579,20 @@ def _set_cg(path: str, values: tuple[int, ...]) -> bool | None:
     try:
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(format_cpulist(values))
+        return True
+    except OSError as exc:
+        log(f"échec écriture {path} : {exc}")
+        return None
+
+
+def _release_mems(path: str) -> bool | None:
+    """Rend au conteneur en marche le droit d'utiliser tous les nœuds : liste vide = héritée du
+    parent (cgroup v2). Aucune page n'est déplacée. True écrite, False déjà libre, None échec."""
+    if not (_read(path) or "").strip():
+        return False
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n")
         return True
     except OSError as exc:
         log(f"échec écriture {path} : {exc}")
@@ -728,7 +744,8 @@ def build_plan(nodes: list[Node], guests: list[Guest], cores_only: bool = False,
         mem_hysteresis_mb = linux.mem_hysteresis_setting()
     reqs = [to_request(g, nodes, state, now, shared_ioh, policy_cooldown_s, resident) for g in guests]
     placements = core.plan(nodes, reqs, cores_only, rebalance, reserved_mb, spread,
-                           mem_hysteresis_mb=mem_hysteresis_mb)
+                           mem_hysteresis_mb=mem_hysteresis_mb,
+                           mem_policy=linux.mem_policy_setting())
     if _isolates(shared_ioh, irq_nodes):
         placements, _ = _isolate_on_shared_ioh(nodes, guests, placements, irq_nodes)
     return [(g, placements[str(g.vmid)]) for g in sorted(guests, key=lambda g: g.vmid)]
