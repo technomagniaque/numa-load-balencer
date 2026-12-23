@@ -567,7 +567,7 @@ def apply_live(p: Placement, g: Guest, run=None, moved: bool = True,
             ram_moved.add(str(g.vmid))
         ok = written is not None and ok
     else:
-        ok = _release_mems(f"{cg}/cpuset.mems") is not None and ok
+        ok = _release_mems(cg) is not None and ok
     return ok or not os.path.isdir(cg)
 
 
@@ -585,18 +585,17 @@ def _set_cg(path: str, values: tuple[int, ...]) -> bool | None:
         return None
 
 
-def _release_mems(path: str) -> bool | None:
-    """Rend au conteneur en marche le droit d'utiliser tous les nœuds : liste vide = héritée du
-    parent (cgroup v2). Aucune page n'est déplacée. True écrite, False déjà libre, None échec."""
-    if not (_read(path) or "").strip():
+def _release_mems(cg: str) -> bool | None:
+    """Rend à un conteneur en marche tous les nœuds permis par son parent (aucune page déplacée :
+    son ancien nœud en fait partie). Le noyau refuse une liste vide tant que le conteneur a des
+    processus (ENOSPC). True écrite, False déjà libre, None échec."""
+    if not (_read(f"{cg}/cpuset.mems") or "").strip():
         return False
-    try:
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write("\n")
-        return True
-    except OSError as exc:
-        log(f"échec écriture {path} : {exc}")
+    allowed = parse_cpulist((_read(f"{os.path.dirname(cg)}/cpuset.mems.effective") or "").strip())
+    if not allowed:
+        log(f"{cg} : nœuds permis par le parent illisibles, conteneur laissé tel quel")
         return None
+    return _set_cg(f"{cg}/cpuset.mems", tuple(allowed))
 
 
 def _write_conf(p: Placement, g: Guest, run) -> bool | None:

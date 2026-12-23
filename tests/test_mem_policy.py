@@ -82,16 +82,34 @@ class PveTest(PveBase):
                 self.assertNotIn("cpuset.mems", self.m.lxc_new_conf(p, g))
 
     def test_running_ct_is_released_from_its_old_strict_node(self):
+        """Une liste vide est refusée par le noyau quand le conteneur tourne (ENOSPC, constaté sur
+        pve1 le 2026-12-23) : on écrit donc tous les nœuds permis par le parent."""
         self.guests()
-        cg = Path(self.m.SYSFS) / "fs/cgroup/lxc/201"
+        parent = Path(self.m.SYSFS) / "fs/cgroup/lxc"
+        cg = parent / "201"
         cg.mkdir(parents=True)
+        (parent / "cpuset.mems.effective").write_text("0-1\n")
         (cg / "cpuset.cpus").write_text("0\n")
         (cg / "cpuset.mems").write_text("1\n")
         g, p = next((g, p) for g, p in self.pairs() if g.vmid == 201)
         self.assertTrue(self.m.apply_live(p, g, run=fake_qm))
-        self.assertEqual((cg / "cpuset.mems").read_text().strip(), "")
+        self.assertEqual((cg / "cpuset.mems").read_text().strip(), "0-1")
         # second passage : rien à réécrire
-        self.assertFalse(self.m._release_mems(str(cg / "cpuset.mems")))
+        self.assertIs(self.m._release_mems(str(cg)), False)
+
+    def test_unrestricted_ct_is_left_alone(self):
+        cg = Path(self.m.SYSFS) / "fs/cgroup/lxc/202"
+        cg.mkdir(parents=True)
+        (cg / "cpuset.mems").write_text("\n")
+        self.assertIs(self.m._release_mems(str(cg)), False)
+        self.assertEqual((cg / "cpuset.mems").read_text(), "\n")
+
+    def test_unknown_parent_nodes_is_reported(self):
+        cg = Path(self.m.SYSFS) / "fs/cgroup/lxc/203"
+        cg.mkdir(parents=True)
+        (cg / "cpuset.mems").write_text("1\n")
+        with redirect_stderr(io.StringIO()):
+            self.assertIsNone(self.m._release_mems(str(cg)))
 
 
 if __name__ == "__main__":
